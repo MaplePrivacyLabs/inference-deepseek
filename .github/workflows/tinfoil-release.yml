@@ -104,7 +104,7 @@ jobs:
 
       # Only attest on public repo; Sigstore OIDC binds sourceRepositoryRef == github.ref.
       - name: Attest image build provenance (Sigstore / GitHub)
-        if: !github.event.repository.private
+        if: github.event.repository.private == false
         uses: actions/attest-build-provenance@00014ed6ed5efc5b1ab7f7f34a39eb55d41aa4f8 # v3.1.0
         with:
           subject-name: ghcr.io/mapleprivacylabs/inference-deepseek
