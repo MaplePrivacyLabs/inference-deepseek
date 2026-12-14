@@ -27,9 +27,9 @@ jobs:
 
       - name: Check committed JSON configurations (active + hill-climb arms)
         run: |
-          python3 check_config.py --allow-placeholders --config tinfoil-config.json
+          python3 check_config.py --require-pinned-image --config tinfoil-config.json
           for cfg in configs/*.json; do
-            python3 check_config.py --allow-placeholders --config "$cfg"
+            python3 check_config.py --require-pinned-image --config "$cfg"
           done
           git diff --exit-code -- tinfoil-config.json configs/
 

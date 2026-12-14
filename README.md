@@ -7,7 +7,7 @@ and enclave configurations for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`**.
 
 | Component | Pin | Notes |
 | --- | --- | --- |
-| Model | `deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522` | Verified Modelwrap schema `2` pack (`noexec`) |
+| Model | `deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe` | Verified Modelwrap schema `2` pack (`noexec`, `a32857a9…_510311346176_04379db7…`) |
 | Confidential VM | `0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c` | IGVM `FORMAT_V3`, NVIDIA driver `595.112.13`, `drain_connections: true`, `include-config-in-attestation: true` |
 | Base vLLM | `vllm/vllm-openai:v0.35.0@sha256:6c27307dbe2b3a583956105529245b6a5d06c69c8892f538a049468321ca06d2` | Commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`, CUDA 13.2.1, FlashInfer `0.7.6.post1`, CC V2 runner staging (`#59981`) |
 | Sidecar | `ghcr.io/tinfoilsh/inference-sidecar@sha256:65ce23d6560c46a1e8614ede187fcbf9798b267aa33878905b4872404787f47d` | Static `v0.0.1` sidecar preserving Maple's dual-key bearer headers |

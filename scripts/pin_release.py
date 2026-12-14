@@ -22,6 +22,7 @@ import check_config  # noqa: E402
 def pin_config(
     config_path: Path,
     *,
+    repo: str | None = None,
     mpk: str | None = None,
     image_digest: str | None = None,
     provenance_workflow: str | None = None,
@@ -32,6 +33,13 @@ def pin_config(
     emit_canonical: Path | None = None,
 ) -> str:
     doc = check_config.load_json_config(config_path.read_text(encoding="utf-8"))
+
+    if repo is not None:
+        if repo not in check_config.ALLOWED_TARGET_REPOS:
+            raise ValueError(
+                f"--repo must be in {sorted(check_config.ALLOWED_TARGET_REPOS)}, got {repo!r}"
+            )
+        doc["models"][0]["repo"] = repo
 
     if mpk is not None:
         match = check_config.MPK_RE.fullmatch(mpk)
@@ -86,6 +94,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Pin Modelwrap MPK, GHCR digest, and/or GitHub provenance in Tinfoil JSON configs."
     )
+    parser.add_argument("--repo", default=None, help="Pinned Hugging Face repo@commit.")
     parser.add_argument("--mpk", default=None, help="Real Modelwrap <hash>_<bytes>_<uuid>.")
     parser.add_argument(
         "--image-digest", default=None, help="Published GHCR digest (sha256:<64-hex>)."
@@ -120,6 +129,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             digest = pin_config(
                 cfg,
+                repo=args.repo,
                 mpk=args.mpk,
                 image_digest=args.image_digest,
                 provenance_workflow=args.provenance_workflow,

@@ -44,8 +44,14 @@ CVM_VERSION_0159_GPU = (
 ALLOWED_CVM_VERSIONS = {CVM_VERSION_0159_GPU}
 
 TARGET_REPO = (
-    "deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522"
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe"
 )
+# Both 1214 commits have byte-identical weights, config.json, tokenizer, and encoding.py
+# (1589ebaa only updated a README.md footnote vs 8108c1f4).
+ALLOWED_TARGET_REPOS = {
+    TARGET_REPO,
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522",
+}
 
 PLACEHOLDER_PREFIX = "REPLACE_AFTER_MODELWRAP_"
 TARGET_MPK_PLACEHOLDER = "REPLACE_AFTER_MODELWRAP_DEEPSEEK_V41_FLASH_1214_HASH_BYTES_UUID"
@@ -455,7 +461,7 @@ def check(
         raise ValueError("models[0] must be an object")
     if (
         target_model.get("name") != "deepseek-v4-1-flash"
-        or target_model.get("repo") != TARGET_REPO
+        or target_model.get("repo") not in ALLOWED_TARGET_REPOS
     ):
         raise ValueError(f"Unexpected target model entry: {target_model!r}")
     if target_model.get("schema") != 2:

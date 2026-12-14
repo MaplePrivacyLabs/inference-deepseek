@@ -6,8 +6,8 @@
   "models": [
     {
       "name": "deepseek-v4-1-flash",
-      "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522",
-      "mpk": "REPLACE_AFTER_MODELWRAP_DEEPSEEK_V41_FLASH_1214_HASH_BYTES_UUID",
+      "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe",
+      "mpk": "a32857a913f560888491572272187314f064d6df64281b217d9c49b3b1687e55_510311346176_04379db7-d4f2-5a76-92b8-3b4f37b24ecc",
       "schema": 2
     }
   ],
@@ -108,7 +108,7 @@
       ],
       "command": [
         "--model",
-        "/tinfoil/mpk/mpk-REPLACE_AFTER_MODELWRAP_DEEPSEEK_V41_FLASH_1214_HASH",
+        "/tinfoil/mpk/mpk-a32857a913f560888491572272187314f064d6df64281b217d9c49b3b1687e55",
         "--served-model-name",
         "deepseek-v4-1-flash",
         "--tokenizer-mode",
