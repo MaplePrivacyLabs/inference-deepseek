@@ -61,9 +61,10 @@ class ReleaseInputs(unittest.TestCase):
             (ROOT / "tinfoil-config.json", "arm-a0"),
             (ROOT / "configs" / "arm-a0-baseline.json", "arm-a0"),
             (ROOT / "configs" / "arm-b1-tuned.json", "arm-b1"),
-            (ROOT / "configs" / "arm-w2a-mega-fp8.json", "generic"),
+            (ROOT / "configs" / "arm-w2a-hybrid-sparse.json", "generic"),
             (ROOT / "configs" / "arm-w2b-mega-nvfp4.json", "generic"),
             (ROOT / "configs" / "arm-w2c-flashinfer-fp8.json", "generic"),
+            (ROOT / "configs" / "arm-w2d-mega-fp8.json", "generic"),
             (ROOT / "configs" / "arm-w3a-fused-markov.json", "generic"),
             (ROOT / "configs" / "arm-w3b-dynsd-tput.json", "generic"),
             (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "generic"),
@@ -108,7 +109,7 @@ class ReleaseInputs(unittest.TestCase):
                 )
 
     def test_rejects_cc_and_security_landmines(self):
-        base = (ROOT / "configs" / "arm-b1-tuned.json").read_text(encoding="utf-8")
+        base = (ROOT / "configs" / "arm-w2a-hybrid-sparse.json").read_text(encoding="utf-8")
 
         cases = [
             ("allow_unencrypted_nvlink", lambda d: d["security"].__setitem__("allow-unencrypted-nvlink", True)),
@@ -183,6 +184,10 @@ class ReleaseInputs(unittest.TestCase):
             (
                 "ep_requires_explicit_allgather_reducescatter",
                 lambda d: d["containers"][0]["command"].append("--enable-expert-parallel"),
+            ),
+            (
+                "no_swa_bounded_replay_forbidden_on_new_arms",
+                lambda d: d["containers"][0]["command"].append("--no-swa-bounded-replay"),
             ),
         ]
 

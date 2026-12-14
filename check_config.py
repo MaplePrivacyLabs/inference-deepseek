@@ -581,6 +581,12 @@ def check(
         if forbidden in flags or forbidden in booleans:
             raise ValueError(f"Forbidden CLI flag present: {forbidden}")
 
+    if "--no-swa-bounded-replay" in booleans and variant != "arm-b1":
+        raise ValueError(
+            "--no-swa-bounded-replay is forbidden (Wave 1 proved it shrinks block_size 128->32, "
+            "causes spurious ct=0 prefix cache misses, and regresses long-ctx prefill by -22% to -35%)"
+        )
+
     if "--all2all-backend" in flags:
         a2a = _require_single_flag(flags, "--all2all-backend")
         if a2a != "allgather_reducescatter":
