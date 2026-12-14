@@ -67,6 +67,7 @@ class ReleaseInputs(unittest.TestCase):
             (ROOT / "configs" / "arm-w2d-mega-fp8.json", "generic"),
             (ROOT / "configs" / "arm-w3a-w2b-fused-markov.json", "generic"),
             (ROOT / "configs" / "arm-w3b-w2b-dynsd-192.json", "generic"),
+            (ROOT / "configs" / "arm-w4a-tp4-champ-baked.json", "generic"),
             (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "generic"),
             (ROOT / "configs" / "arm-w5b-dep4-fallback.json", "generic"),
             (ROOT / "configs" / "arm-w6a-tp8.json", "generic"),
@@ -298,7 +299,7 @@ class ReleaseInputs(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
 
-    def test_dockerfile_pins_exact_upstream_sidecar_commit_and_all_18_patches(self):
+    def test_dockerfile_pins_exact_upstream_sidecar_commit_and_all_19_patches(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn(f"ARG VLLM_BASE_IMAGE={check_config.UPSTREAM_VLLM_IMAGE}", dockerfile)
         self.assertIn(f"ARG VLLM_BASE_COMMIT={check_config.UPSTREAM_VLLM_COMMIT}", dockerfile)
@@ -308,6 +309,8 @@ class ReleaseInputs(unittest.TestCase):
         self.assertIn("VLLM_NO_USAGE_STATS=1", dockerfile)
         self.assertIn("install_metrics_auth.py", dockerfile)
         self.assertIn("apply_tinfoil_patches.py --recompile", dockerfile)
+        self.assertIn("COPY autotune/ /opt/maple/autotune/", dockerfile)
+        self.assertIn("chmod -R a+rX /opt/maple/autotune", dockerfile)
         self.assertIn('ENTRYPOINT ["/opt/tinfoil/inference-sidecar", "vllm", "serve"]', dockerfile)
 
         for patch_name in (
@@ -327,16 +330,31 @@ class ReleaseInputs(unittest.TestCase):
             "0103-upstream-73288-deepseek-singular-dsml-opener.patch",
             "0104-upstream-73873-deepseek-v41-guard-orphan-dsml.patch",
             "0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch",
+            "0201-upstream-72729-parallelize-deepseek-v41-tokenization.patch",
             "flashinfer/0007-flashinfer-globaltimer-include.patch",
             "flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch",
         ):
             self.assertIn(patch_name, dockerfile)
 
-        # Intentionally excluded from baseline image:
-        # 0020 (keeps 1214 native reasoning budgets), 0042 (no CPU KV offload), 0201 (optional Wave 4).
+        # Intentionally excluded: 0020 (keeps 1214 native reasoning budgets), 0042 (no CPU KV offload).
         self.assertNotIn("0020-deepseek-v41-released-reasoning-effort.patch", dockerfile)
         self.assertNotIn("0042-", dockerfile)
-        self.assertNotIn("0201-upstream-72729", dockerfile)
+
+    def test_baked_sm103a_autotune_cache_valid_across_all_4_ranks(self):
+        cache_dir = (
+            ROOT
+            / "autotune"
+            / "0.7.6.post1"
+            / "103a"
+            / "3eeae11422f0d766d9463e43a646062c336d4a2a8ab3f5b31a69742551f375e3"
+        )
+        rank0 = json.loads((cache_dir / "autotune_configs_dp0_rank0.json").read_text(encoding="utf-8"))
+        self.assertEqual(rank0["_metadata"]["flashinfer_version"], "0.7.6.post1")
+        self.assertEqual(rank0["_metadata"]["gpu"], "NVIDIA B300 SXM6 AC")
+        self.assertGreaterEqual(len(rank0), 233)
+        for rank in (1, 2, 3):
+            other = json.loads((cache_dir / f"autotune_configs_dp0_rank{rank}.json").read_text(encoding="utf-8"))
+            self.assertEqual(other, rank0)
 
 
 def _replace_flag(doc: dict, flag: str, value: str) -> None:

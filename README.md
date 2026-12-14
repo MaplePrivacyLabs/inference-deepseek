@@ -42,6 +42,8 @@ enclave (no egress), and `allow-unencrypted-nvlink: false`:
 - **Wave 3 (4x B300 TP4 DSpark & Sampling — built on Champion `W2B` `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla`):**
   - `configs/arm-w3a-w2b-fused-markov.json`: 1-variable swap from `W2B` — drops `--enable-batch-sharded-sampling` and adds `--additional-config '{"dspark_fused_markov":true}'` (`seqs=128`, DynSD `[[1,64,5],[65,128,3]]`).
   - `configs/arm-w3b-w2b-dynsd-192.json`: Champion `W2B` (`--enable-batch-sharded-sampling`) + `--max-num-seqs 192` + 3-tier DynSD `[[1,32,5],[33,96,3],[97,192,2]]`.
+- **Wave 4A (Combined TP4 Champion + Pre-Baked SM103a FlashInfer Autotune + Patch `0201` Parallel Tokenization):**
+  - `configs/arm-w4a-tp4-champ-baked.json`: Combines `W3A` (`dspark_fused_markov: true`) + `W3B` (`seqs=144`, 3-tier DynSD `[[1,32,5],[33,96,3],[97,144,2]]`) + pre-baked SM103a FlashInfer autotune (`VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/opt/maple/autotune/0.7.6.post1/103a`, `VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE=1`, 231 tuned ops across all 4 TP ranks).
 - **Wave 5 (4x B300 DEP4: `TP1 + DP4 + EP4` + `nvfp4_ds_mla`):**
   - `configs/arm-w5a-dep4-megamoe.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` + `deep_gemm_mega_moe` + `--all2all-backend allgather_reducescatter` + `embedding_across_dp: true` + `dspark_fused_markov: true` + `seqs=128/rank` + static DSpark `k=5`.
   - `configs/arm-w5b-dep4-fallback.json`: Same DEP4 layout without `deep_gemm_mega_moe` (CC fallback).
