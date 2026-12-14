@@ -61,12 +61,26 @@ class ReleaseInputs(unittest.TestCase):
             (ROOT / "tinfoil-config.json", "arm-a0"),
             (ROOT / "configs" / "arm-a0-baseline.json", "arm-a0"),
             (ROOT / "configs" / "arm-b1-tuned.json", "arm-b1"),
+            (ROOT / "configs" / "arm-w2a-mega-fp8.json", "generic"),
+            (ROOT / "configs" / "arm-w2b-mega-nvfp4.json", "generic"),
+            (ROOT / "configs" / "arm-w2c-flashinfer-fp8.json", "generic"),
+            (ROOT / "configs" / "arm-w3a-fused-markov.json", "generic"),
+            (ROOT / "configs" / "arm-w3b-dynsd-tput.json", "generic"),
+            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "generic"),
+            (ROOT / "configs" / "arm-w5b-dep4-fallback.json", "generic"),
+            (ROOT / "configs" / "arm-w6a-tp8.json", "generic"),
+            (ROOT / "configs" / "arm-w6b-dep8-megamoe.json", "generic"),
         ]
+        discovered = sorted((ROOT / "configs").glob("*.json"))
+        self.assertEqual(
+            [p.name for p in discovered],
+            sorted(p.name for p, _ in configs if p.parent.name == "configs"),
+        )
         for path, variant in configs:
             with self.subTest(config=path.name, variant=variant):
                 self.assertEqual(check_config.detect_variant(path), variant)
                 raw = path.read_text(encoding="utf-8")
-                # Pre-Modelwrap/pre-publish placeholders pass with --allow-placeholders
+                # Pre-Modelwrap placeholders pass with --allow-placeholders
                 doc = check_config.check(raw, allow_placeholders=True, variant=variant)
                 canon = check_config.canonicalize(doc)
                 self.assertTrue(canon.startswith(b'{"containers":['))
@@ -158,11 +172,53 @@ class ReleaseInputs(unittest.TestCase):
                 "json_null_forbidden",
                 lambda d: d["containers"][0].__setitem__("provenance", None),
             ),
+            (
+                "bare_nvfp4_kv_rejected",
+                lambda d: _replace_flag(d, "--kv-cache-dtype", "nvfp4"),
+            ),
+            (
+                "nvfp4_ds_mla_requires_mega_attn",
+                lambda d: _replace_flag(d, "--kv-cache-dtype", "nvfp4_ds_mla"),
+            ),
+            (
+                "ep_requires_explicit_allgather_reducescatter",
+                lambda d: d["containers"][0]["command"].append("--enable-expert-parallel"),
+            ),
         ]
 
         for label, mutator in cases:
             with self.subTest(case=label):
                 broken = mutate_doc(base, mutator)
+                with self.assertRaises(ValueError):
+                    check_config.check(broken, variant="generic")
+
+    def test_rejects_dep_specific_v035_landmines(self):
+        dep_base = (ROOT / "configs" / "arm-w5a-dep4-megamoe.json").read_text(encoding="utf-8")
+        dep_cases = [
+            (
+                "tp1_batch_sharded_sampling_forbidden",
+                lambda d: d["containers"][0]["command"].append("--enable-batch-sharded-sampling"),
+            ),
+            (
+                "dp_dynamic_sd_forbidden",
+                lambda d: _replace_flag(
+                    d,
+                    "--speculative-config",
+                    '{"method":"dspark","num_speculative_tokens":5,"num_speculative_tokens_per_batch_size":[[1,32,5],[33,128,3]],"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}',
+                ),
+            ),
+            (
+                "dep_missing_embedding_across_dp",
+                lambda d: _replace_flag(d, "--engram-config", '{"cpu_offload":false}'),
+            ),
+            (
+                "dep_wrong_all2all_backend",
+                lambda d: _replace_flag(d, "--all2all-backend", "auto"),
+            ),
+        ]
+        for label, mutator in dep_cases:
+            with self.subTest(case=label):
+                broken = mutate_doc(dep_base, mutator)
                 with self.assertRaises(ValueError):
                     check_config.check(broken, variant="generic")
 

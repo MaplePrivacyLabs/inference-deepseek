@@ -144,6 +144,7 @@ REQUIRED_ENV = {
 OPTIONAL_ALLOWED_ENV_KEYS = {
     "VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE",
     "VLLM_FLASHINFER_ALLREDUCE_BACKEND",
+    "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
 }
 
 EXPECTED_PUBLIC_PATHS = [
@@ -173,7 +174,7 @@ ALLOWED_ATTENTION_BACKENDS = {
     "FLASHINFER_MLA_SPARSE_DSV41",
 }
 
-ALLOWED_KV_CACHE_DTYPES = {"fp8_ds_mla", "fp8", "auto", "nvfp4"}
+ALLOWED_KV_CACHE_DTYPES = {"fp8_ds_mla", "fp8", "auto", "nvfp4_ds_mla"}
 
 VALID_VARIANTS = ("arm-a0", "arm-b1", "generic")
 
@@ -425,6 +426,13 @@ def check(
             raise ValueError(f"Expected cpus 56 for 4x B300 CVM, got {doc['cpus']!r}")
         if doc["memory"] != 786432:
             raise ValueError(f"Expected memory 786432 (768 GiB) for 4x B300 CVM, got {doc['memory']!r}")
+    elif gpus == 8:
+        if doc["cpus"] not in (112, 120):
+            raise ValueError(f"Expected cpus in {{112, 120}} for 8x B300 CVM, got {doc['cpus']!r}")
+        if doc["memory"] not in (524288, 1048576, 1572864):
+            raise ValueError(
+                f"Expected memory in {{524288, 1048576, 1572864}} for 8x B300 CVM, got {doc['memory']!r}"
+            )
 
     # Security block: mandatory for 0.15.9+gpu FORMAT_V3 attestation and encrypted NVLink.
     security = doc["security"]
@@ -552,6 +560,10 @@ def check(
         "VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE"
     ] not in ("0", "1"):
         raise ValueError("VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE must be '0' or '1'")
+    if "VLLM_RANDOMIZE_DP_DUMMY_INPUTS" in env_map and env_map[
+        "VLLM_RANDOMIZE_DP_DUMMY_INPUTS"
+    ] not in ("0", "1"):
+        raise ValueError("VLLM_RANDOMIZE_DP_DUMMY_INPUTS must be '0' or '1'")
 
     # Command / CLI flags.
     command = container.get("command")
@@ -563,8 +575,16 @@ def check(
         if forbidden in flags or forbidden in booleans:
             raise ValueError(f"Forbidden CLI flag present: {forbidden}")
 
-    if flags.get("--all2all-backend") == ["auto"]:
-        raise ValueError("--all2all-backend auto is forbidden under B300 CC (selects unqualified one-sided NVLink)")
+    if "--all2all-backend" in flags:
+        a2a = _require_single_flag(flags, "--all2all-backend")
+        if a2a != "allgather_reducescatter":
+            raise ValueError(
+                f"--all2all-backend {a2a!r} is forbidden under B300 CC; use 'allgather_reducescatter'"
+            )
+    elif "--enable-expert-parallel" in booleans:
+        raise ValueError(
+            "--enable-expert-parallel must explicitly pass --all2all-backend allgather_reducescatter under B300 CC"
+        )
 
     expected_target_path = f"/tinfoil/mpk/mpk-{target_hash}"
     if _require_single_flag(flags, "--model") != expected_target_path:
@@ -596,6 +616,10 @@ def check(
         raise ValueError(
             f"TP ({tp_size}) * DP ({dp_size}) must equal gpus ({gpus})"
         )
+    if tp_size == 1 and "--enable-batch-sharded-sampling" in booleans:
+        raise ValueError(
+            "--enable-batch-sharded-sampling raises ValueError when tp_size == 1 (vllm.py:3561)"
+        )
 
     attn_backend = _require_single_flag(flags, "--attention-backend")
     if attn_backend not in ALLOWED_ATTENTION_BACKENDS:
@@ -606,8 +630,10 @@ def check(
     kv_dtype = _require_single_flag(flags, "--kv-cache-dtype")
     if kv_dtype not in ALLOWED_KV_CACHE_DTYPES:
         raise ValueError(f"Unexpected --kv-cache-dtype {kv_dtype!r}")
-    if attn_backend == "FLASHINFER_MLA_SPARSE_DSV41" and kv_dtype == "fp8_ds_mla":
-        raise ValueError("FLASHINFER_MLA_SPARSE_DSV41 rejects fp8_ds_mla on SM10x; use fp8")
+    if attn_backend == "FLASHINFER_MLA_SPARSE_DSV41" and kv_dtype in ("fp8_ds_mla", "nvfp4_ds_mla"):
+        raise ValueError(f"FLASHINFER_MLA_SPARSE_DSV41 rejects {kv_dtype!r} on SM10x; use 'fp8'")
+    if kv_dtype == "nvfp4_ds_mla" and attn_backend != "FLASHMLA_MEGA_ATTN_DSV41":
+        raise ValueError("kv_cache_dtype='nvfp4_ds_mla' requires FLASHMLA_MEGA_ATTN_DSV41")
 
     gpu_util = float(_require_single_flag(flags, "--gpu-memory-utilization"))
     if gpu_util <= 0.0 or gpu_util > 0.92:
@@ -631,6 +657,10 @@ def check(
     if engram_cfg.get("cpu_offload") is not False:
         raise ValueError(
             f"--engram-config must set cpu_offload: false under CC (UVA disabled), got {engram_cfg!r}"
+        )
+    if dp_size > 1 and engram_cfg.get("embedding_across_dp") is not True:
+        raise ValueError(
+            "DEP configs (dp_size > 1) with cpu_offload: false require engram-config embedding_across_dp: true for HBM fit"
         )
 
     # --reasoning-effort-map: prevents HTTP 400 on minimal/medium (#62220) while preserving 1214 native tiers.
@@ -680,6 +710,10 @@ def check(
         if spec_cfg.get("rejection_sample_method") not in ("block", "standard"):
             raise ValueError(f"Unexpected rejection_sample_method: {spec_cfg.get('rejection_sample_method')!r}")
         if "num_speculative_tokens_per_batch_size" in spec_cfg:
+            if dp_size > 1:
+                raise ValueError(
+                    "num_speculative_tokens_per_batch_size is unsupported with dp_size > 1 (vllm.py:1236 MoE DP deadlock)"
+                )
             max_seqs = int(_require_single_flag(flags, "--max-num-seqs"))
             tiers = spec_cfg["num_speculative_tokens_per_batch_size"]
             max_k = int(spec_cfg["num_speculative_tokens"])

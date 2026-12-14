@@ -31,8 +31,22 @@ All configurations target Tinfoil `0.15.9+gpu` canonical JSON (`FORMAT_V3`),
 with `read_only: true`, omitted `shm_size` (auto 50% RAM = 384 GiB), airgapped
 enclave (no egress), and `allow-unencrypted-nvlink: false`:
 
-- `configs/arm-a0-baseline.json` (initial `tinfoil-config.json`): Hardened 4x B300 TP4 CC baseline (`FLASHMLA_SPARSE_DSV41`, `fp8_ds_mla`, `seqs=64`, `mbt=8192`, `util=0.90`, `FULL_AND_PIECEWISE` prefill graphs `512..8192` + `0022`, `prefill-schedule-interval=4`, static DSpark `k=5`, `--no-enable-flashinfer-autotune` until champion cache is baked).
-- `configs/arm-b1-tuned.json`: Primary tuned 4x B300 TP4 candidate adding MXFP4 indexer K cache (`--attention-config '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'`), `--no-swa-bounded-replay`, `--async-scheduling`, `--enable-batch-sharded-sampling`, `seqs=256`, `mbt=16384` (prefill graphs `512..16384`), `util=0.92`, and dynamic DSpark tiers `[[1,32,5],[33,96,3],[97,192,2],[193,256,1]]`.
+- **Wave 1 (Baseline vs Tuned TP4):**
+  - `configs/arm-a0-baseline.json` (initial `tinfoil-config.json`): Hardened 4x B300 TP4 CC baseline (`FLASHMLA_SPARSE_DSV41`, `fp8_ds_mla`, `seqs=64`, `mbt=8192`, `util=0.90`, `FULL_AND_PIECEWISE` prefill graphs `512..8192` + `0022`, `prefill-schedule-interval=4`, static DSpark `k=5`, `--no-enable-flashinfer-autotune` until champion cache is baked).
+  - `configs/arm-b1-tuned.json`: Primary tuned 4x B300 TP4 candidate adding MXFP4 indexer K cache (`--attention-config '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'`), `--no-swa-bounded-replay`, `--async-scheduling`, `--enable-batch-sharded-sampling`, `seqs=256`, `mbt=16384` (prefill graphs `512..16384`), `util=0.92`, and dynamic DSpark tiers `[[1,32,5],[33,96,3],[97,192,2],[193,256,1]]`.
+- **Wave 2 (4x B300 TP4 Attention Backends):**
+  - `configs/arm-w2a-mega-fp8.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `fp8_ds_mla` + `0022`.
+  - `configs/arm-w2b-mega-nvfp4.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` (288 B NVFP4 compressed KV) + `0022`.
+  - `configs/arm-w2c-flashinfer-fp8.json`: `FLASHINFER_MLA_SPARSE_DSV41` + `fp8` + `deep_select` (omits `0022` metadata graph replay).
+- **Wave 3 (4x B300 TP4 DSpark & Sampling):**
+  - `configs/arm-w3a-fused-markov.json`: `--additional-config '{"dspark_fused_markov":true}'` (mutually exclusive with `--enable-batch-sharded-sampling`) + latency-biased DynSD.
+  - `configs/arm-w3b-dynsd-tput.json`: `--enable-batch-sharded-sampling` + throughput-biased DynSD `[[1,16,5],[17,64,3],[65,128,2],[129,256,1]]`.
+- **Wave 5 (4x B300 DEP4: `TP1 + DP4 + EP4`):**
+  - `configs/arm-w5a-dep4-megamoe.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `deep_gemm_mega_moe` + `--all2all-backend allgather_reducescatter` + `embedding_across_dp: true` + `dspark_fused_markov: true` + `seqs=128/rank` + static DSpark `k=5`.
+  - `configs/arm-w5b-dep4-fallback.json`: Same DEP4 layout without `deep_gemm_mega_moe` (CC fallback).
+- **Wave 6 (8x B300 `titanium-5`: `112` vCPU / `1572864` MiB):**
+  - `configs/arm-w6a-tp8.json`: 8x B300 `TP8` (`FLASHMLA_MEGA_ATTN_DSV41` + `0022` + DynSD).
+  - `configs/arm-w6b-dep8-megamoe.json`: 8x B300 `DEP8` (`TP1 + DP8 + EP8` + `FLASHMLA_MEGA_ATTN_DSV41` + `deep_gemm_mega_moe`).
 
 ## Local Validation & Canonicalization
 
