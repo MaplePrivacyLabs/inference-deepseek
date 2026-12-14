@@ -39,15 +39,15 @@ enclave (no egress), and `allow-unencrypted-nvlink: false`:
   - `configs/arm-w2b-mega-nvfp4.json`: 1-variable diff from `arm-w2a-hybrid-sparse.json` -> `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` (288 B NVFP4 compressed KV) + `0022`.
   - `configs/arm-w2c-flashinfer-fp8.json`: `FLASHINFER_MLA_SPARSE_DSV41` + `fp8` + `deep_select` (omits `0022` metadata graph replay).
   - `configs/arm-w2d-mega-fp8.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `fp8_ds_mla` + `0022` (apple-to-apple kernel comparison).
-- **Wave 3 (4x B300 TP4 DSpark & Sampling):**
-  - `configs/arm-w3a-fused-markov.json`: `--additional-config '{"dspark_fused_markov":true}'` (mutually exclusive with `--enable-batch-sharded-sampling`) + latency-biased DynSD.
-  - `configs/arm-w3b-dynsd-tput.json`: `--enable-batch-sharded-sampling` + throughput-biased DynSD `[[1,16,5],[17,64,3],[65,128,2],[129,256,1]]`.
-- **Wave 5 (4x B300 DEP4: `TP1 + DP4 + EP4`):**
-  - `configs/arm-w5a-dep4-megamoe.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `deep_gemm_mega_moe` + `--all2all-backend allgather_reducescatter` + `embedding_across_dp: true` + `dspark_fused_markov: true` + `seqs=128/rank` + static DSpark `k=5`.
+- **Wave 3 (4x B300 TP4 DSpark & Sampling — built on Champion `W2B` `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla`):**
+  - `configs/arm-w3a-w2b-fused-markov.json`: 1-variable swap from `W2B` — drops `--enable-batch-sharded-sampling` and adds `--additional-config '{"dspark_fused_markov":true}'` (`seqs=128`, DynSD `[[1,64,5],[65,128,3]]`).
+  - `configs/arm-w3b-w2b-dynsd-192.json`: Champion `W2B` (`--enable-batch-sharded-sampling`) + `--max-num-seqs 192` + 3-tier DynSD `[[1,32,5],[33,96,3],[97,192,2]]`.
+- **Wave 5 (4x B300 DEP4: `TP1 + DP4 + EP4` + `nvfp4_ds_mla`):**
+  - `configs/arm-w5a-dep4-megamoe.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` + `deep_gemm_mega_moe` + `--all2all-backend allgather_reducescatter` + `embedding_across_dp: true` + `dspark_fused_markov: true` + `seqs=128/rank` + static DSpark `k=5`.
   - `configs/arm-w5b-dep4-fallback.json`: Same DEP4 layout without `deep_gemm_mega_moe` (CC fallback).
-- **Wave 6 (8x B300 `titanium-5`: `112` vCPU / `1572864` MiB):**
-  - `configs/arm-w6a-tp8.json`: 8x B300 `TP8` (`FLASHMLA_MEGA_ATTN_DSV41` + `0022` + DynSD).
-  - `configs/arm-w6b-dep8-megamoe.json`: 8x B300 `DEP8` (`TP1 + DP8 + EP8` + `FLASHMLA_MEGA_ATTN_DSV41` + `deep_gemm_mega_moe`).
+- **Wave 6 (8x B300 `titanium-5`: `112` vCPU / `1572864` MiB + `nvfp4_ds_mla`):**
+  - `configs/arm-w6a-tp8.json`: 8x B300 `TP8` (`FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` + `0022` + DynSD).
+  - `configs/arm-w6b-dep8-megamoe.json`: 8x B300 `DEP8` (`TP1 + DP8 + EP8` + `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` + `deep_gemm_mega_moe`).
 
 ## Local Validation & Canonicalization
 

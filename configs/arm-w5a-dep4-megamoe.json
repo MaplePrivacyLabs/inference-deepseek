@@ -123,7 +123,7 @@
         "--attention-backend",
         "FLASHMLA_MEGA_ATTN_DSV41",
         "--kv-cache-dtype",
-        "fp8_ds_mla",
+        "nvfp4_ds_mla",
         "--mm-encoder-tp-mode",
         "data",
         "--engram-config",
