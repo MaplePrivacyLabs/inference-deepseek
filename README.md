@@ -1,41 +1,74 @@
-# Maple DeepSeek inference configuration
+# Maple DeepSeek-V4.1-Flash-1214 Confidential Inference
 
-Tinfoil Containers configuration for **DeepSeek-V4.1-Flash-1017** on four
-NVIDIA B300 GPUs. This repository publishes the measured deployment configuration;
-it reuses Tinfoil's digest-pinned inference image and verified model pack.
+Reproducible Tinfoil Confidential Compute (NVIDIA B300 / SM103) container image
+and enclave configurations for **`deepseek-ai/DeepSeek-V4.1-Flash-1214`**.
 
-## Upstream provenance
+## Architecture & Provenance
 
-`tinfoil-config.yml` derives from
-[tinfoilsh/confidential-deepseek-v4-1-flash v0.0.6+b300](https://github.com/tinfoilsh/confidential-deepseek-v4-1-flash/tree/v0.0.6%2Bb300),
-commit `28775a51ed83ddd1cd295852db46499d7d50c480`.
+| Component | Pin | Notes |
+| --- | --- | --- |
+| Model | `deepseek-ai/DeepSeek-V4.1-Flash-1214@1589ebaad349c28fa53ee02584ff0b48c1728522` | Verified Modelwrap schema `2` pack (`noexec`) |
+| Confidential VM | `0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c` | IGVM `FORMAT_V3`, NVIDIA driver `595.112.13`, `drain_connections: true`, `include-config-in-attestation: true` |
+| Base vLLM | `vllm/vllm-openai:v0.35.0@sha256:6c27307dbe2b3a583956105529245b6a5d06c69c8892f538a049468321ca06d2` | Commit `4cc0dd4cb95e7cbe783e2532778520cfda95b914`, CUDA 13.2.1, FlashInfer `0.7.6.post1`, CC V2 runner staging (`#59981`) |
+| Sidecar | `ghcr.io/tinfoilsh/inference-sidecar@sha256:65ce23d6560c46a1e8614ede187fcbf9798b267aa33878905b4872404787f47d` | Static `v0.0.1` sidecar preserving Maple's dual-key bearer headers |
+| Auth Guard | `maple_metrics_auth.py` (`--middleware maple_metrics_auth.MetricsAuthMiddleware`) | Stdlib-only ASGI guard: `VLLM_API_KEY` on `/v1/*`, `METRICS_API_KEY` on `/metrics`, `shim.authenticated: false`, `VLLM_USE_RUST_FRONTEND=0` |
+| Vision (DeepSeek-ViT) | Enabled (`--mm-encoder-tp-mode data`) | Protected by Tinfoil `0008` + `0012` isolation, `--allowed-media-domains disabled.invalid`, and pixel/decode bounds |
+| Reasoning Budgets | Upstream `1214` native (`low:50, high:75, xhigh:75, max:100`) | Tinfoil `0020` intentionally dropped; `--reasoning-effort-map '{"minimal":"low","medium":"high"}'` prevents HTTP 400 (`#62220`) |
 
-- Model: `deepseek-ai/DeepSeek-V4.1-Flash-1017`
-- Model revision: `1bae0e1088993b9b82de08f59de5be5a34e42170`
-- Image digest: `sha256:01dae35f82bd4fb13376a9d1f0330e4109c1c03a07532f8df3bb12f9b0e58880`
-- Resources: four GPUs, 56 CPUs, 768 GiB RAM; tensor parallelism four.
-- Confidential VM image: `0.14.17`; verified model-pack schema: `2`.
-- Authentication: native vLLM bearer authentication with required `VLLM_API_KEY`;
-  the CVM metrics handlers use required `METRICS_API_KEY`. Secret values are
-  deployment settings. The upstream `/tokenize` and `/metrics` paths are omitted.
+## Vendored Patch Queue (`patches/MANIFEST.md`)
 
-The release workflows derive from
-[Tinfoil's container template](https://github.com/tinfoilsh/tinfoil-containers-template/tree/0eddc320b8f328d7a3c057152596934444ac2d75/.github/workflows).
-The measurement action is pinned to the same `v0.14.0` commit used by the
-upstream DeepSeek release. These workflows do not rebuild or publish an inference
-image.
+Applied strictly with zero fuzz, `ast.parse` validation, and unchecked-hash
+bytecode precompilation via `scripts/apply_tinfoil_patches.py`:
 
-## Publish a configuration release
+- **11 Tinfoil `v0.35.0` `vllm/` patches:** `0008` (per-request MM failure isolation), `0011` (unconditional KV cache block zeroing), `0012` (per-request MM encoder batching), `0013` (shared tokenizer pool), `0014` (CUDA graph stream sync), `0015` (bounded grammar compilation time), `0017` (CC-safe spec-decode events), `0021` (fail closed on missing FlashInfer autotune cache when required), `0022` (CUDA-graph-recorded decode attention metadata for stock FlashMLA), `0048` (explicit `trtllm-gen` sparse MLA decode backend), `0054` (in-place MLA prefill output).
+- **5 upstream vLLM cherry-picks:** `0101` (`#69945` CC `.cuda()` `memory_format` keyword fix), `0102` (`#73524` unwrapped DSML wrapper-key holdback), `0103` (`#73288` singular DSML openers), `0104` (`#73873` orphan DSML guard), `0105` (`#73387` 4 MiB tool-schema expansion cap).
+- **2 Tinfoil FlashInfer `0.7.6.post1` patches:** `flashinfer/0007` (globaltimer include), `flashinfer/0016` (autotuner profiling graph MemPool lifecycle).
+- **Staged for optional Wave-4 A/B (`patches/optional-wave4/`, not in baseline):** `0201` (`#72729` parallel Rust tokenization).
 
-Run **Tinfoil Release** with a new version such as `v0.1.0`. It creates the
-source tag, dispatches the publish workflow on that tag, measures the configuration,
-and publishes the release and attestation under this repository's identity.
-Wait for both workflow phases and the published release before selecting it in
-Tinfoil Containers.
+## Configuration Arms
 
-Instance names, target hosts and custom domains are deployment settings. API keys
-and other credential values must remain outside this public repository.
+All configurations target Tinfoil `0.15.9+gpu` canonical JSON (`FORMAT_V3`),
+with `read_only: true`, omitted `shm_size` (auto 50% RAM = 384 GiB), airgapped
+enclave (no egress), and `allow-unencrypted-nvlink: false`:
 
-The model's license is maintained by
-[DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/LICENSE).
-See the linked upstream repositories for their source and notices.
+- `configs/arm-a0-baseline.json` (initial `tinfoil-config.json`): Hardened 4x B300 TP4 CC baseline (`FLASHMLA_SPARSE_DSV41`, `fp8_ds_mla`, `seqs=64`, `mbt=8192`, `util=0.90`, `FULL_AND_PIECEWISE` prefill graphs `512..8192` + `0022`, `prefill-schedule-interval=4`, static DSpark `k=5`, `--no-enable-flashinfer-autotune` until champion cache is baked).
+- `configs/arm-b1-tuned.json`: Primary tuned 4x B300 TP4 candidate adding MXFP4 indexer K cache (`--attention-config '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'`), `--no-swa-bounded-replay`, `--async-scheduling`, `--enable-batch-sharded-sampling`, `seqs=256`, `mbt=16384` (prefill graphs `512..16384`), `util=0.92`, and dynamic DSpark tiers `[[1,32,5],[33,96,3],[97,192,2],[193,256,1]]`.
+
+## Local Validation & Canonicalization
+
+```bash
+# Run full unit test suite (metrics auth, patch applier + SHA256SUMS, CC config invariants)
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+
+# Validate configs (pass --allow-placeholders before Modelwrap / GHCR digest pinning)
+python3 check_config.py --allow-placeholders --config tinfoil-config.json
+python3 check_config.py --allow-placeholders --config configs/arm-a0-baseline.json
+python3 check_config.py --allow-placeholders --config configs/arm-b1-tuned.json
+
+# Verify RFC 8785 canonical JSON & SEV-SNP HOST_DATA digest with tinfoil CLI v0.19.37+
+tinfoil container config configs/arm-a0-baseline.json > /dev/null
+```
+
+## Pinning & Releasing (`FORMAT_V3` / `0.15.9+gpu`)
+
+1. **Pin Modelwrap `.mpk` & GHCR image digest:**
+   ```bash
+   python3 scripts/pin_release.py \
+     --mpk "<64-hex>_<bytes>_<uuid>" \
+     --image-digest "sha256:<64-hex>" \
+     tinfoil-config.json configs/arm-a0-baseline.json configs/arm-b1-tuned.json
+   ```
+2. **Stage-0 live qualification** (never prints secrets; reads `VLLM_API_KEY` & `METRICS_API_KEY` from env):
+   ```bash
+   python3 scripts/stage0_qualify.py --base-url "https://<endpoint>" --model deepseek-v4-1-flash
+   ```
+3. **Production release:** Tag and push `vX.Y.Z` on `main`. `.github/workflows/tinfoil-release.yml`
+   builds and pushes the reproducible image (`SOURCE_DATE_EPOCH=0`), publishes a
+   GitHub Sigstore build provenance attestation (`actions/attest-build-provenance`),
+   pins the digest & matching `provenance.github` metadata, emits the RFC 8785
+   canonical `tinfoil-config.canonical.json` (whose SHA-256 equals SEV-SNP
+   `HOST_DATA` for `tinfoil-rs` `Trust::EmbeddedConfig`), and attaches both
+   configs to the GitHub Release.
+
+Secrets (`VLLM_API_KEY`, `METRICS_API_KEY`) are Tinfoil deployment settings and
+must never be committed to this public repository.

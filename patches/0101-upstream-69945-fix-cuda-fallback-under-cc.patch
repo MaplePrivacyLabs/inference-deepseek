@@ -1,0 +1,25 @@
+From 52c7dea8ab3294f21d378d0a47d3234c5acb4396 Mon Sep 17 00:00:00 2001
+From: Dmitry Ryabkov <dryabkov@gmail.com>
+Date: Fri, 4 Dec 2026 18:04:11 +0100
+Subject: [PATCH] Fix .cuda() fallback under NVIDIA Confidential Computing (upstream #69945)
+
+Backport of merged vllm-project/vllm#69945 (commit 52c7dea8ab), which landed on
+main before v0.35.0 was tagged but was not cherry-picked into v0.35.0.
+torch.Tensor.cuda() requires memory_format as a keyword argument.
+
+Drop when: upgrading to a vLLM release containing #69945 (v0.36.0+).
+---
+
+diff --git a/vllm/v1/conf_compute_utils.py b/vllm/v1/conf_compute_utils.py
+index 9e4a8e8596..c433c17fa5 100644
+--- a/vllm/v1/conf_compute_utils.py
++++ b/vllm/v1/conf_compute_utils.py
+@@ -279,7 +279,7 @@ def _cuda(
+         if isinstance(device, int):
+             device = torch.device("cuda", device)
+         return _h2d(self, torch.device(device))
+-    return _orig_cuda(self, device, non_blocking, memory_format)
++    return _orig_cuda(self, device, non_blocking, memory_format=memory_format)
+ 
+ 
+ def _patch_event_methods(cls: Any) -> dict[str, Any]:

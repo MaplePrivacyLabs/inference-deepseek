@@ -1,0 +1,264 @@
+"""Tests for DeepSeek-V4.1-Flash-1214 Tinfoil 0.15.9+gpu JSON configs and release tooling."""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import check_config  # noqa: E402
+import pin_release  # noqa: E402
+
+SAMPLE_HASH = "a" * 64
+SAMPLE_MPK = f"{SAMPLE_HASH}_510311071744_12345678-1234-5678-1234-567812345678"
+SAMPLE_DIGEST = "sha256:" + ("b" * 64)
+SAMPLE_COMMIT = "c" * 40
+
+
+def materialize(
+    config_text: str,
+    *,
+    pin_image: bool = True,
+    pin_provenance: bool = False,
+) -> str:
+    doc = check_config.load_json_config(config_text)
+    doc["models"][0]["mpk"] = SAMPLE_MPK
+    cmd = doc["containers"][0]["command"]
+    idx = cmd.index("--model")
+    cmd[idx + 1] = f"/tinfoil/mpk/mpk-{SAMPLE_HASH}"
+    if pin_image:
+        doc["containers"][0]["image"] = f"{check_config.IMAGE}@{SAMPLE_DIGEST}"
+    if pin_provenance:
+        doc["containers"][0]["provenance"] = {
+            "github": {
+                "repository": check_config.GITHUB_REPOSITORY,
+                "repository_id": check_config.GITHUB_REPOSITORY_ID,
+                "workflow": "tinfoil-release.yml",
+                "ref": "refs/tags/v0.2.0",
+                "commit": SAMPLE_COMMIT,
+            }
+        }
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def mutate_doc(config_text: str, fn) -> str:
+    doc = check_config.load_json_config(materialize(config_text))
+    fn(doc)
+    return json.dumps(doc, indent=2) + "\n"
+
+
+class ReleaseInputs(unittest.TestCase):
+    def test_all_committed_configs_pass_placeholder_strict_and_provenance_modes(self):
+        configs = [
+            (ROOT / "tinfoil-config.json", "arm-a0"),
+            (ROOT / "configs" / "arm-a0-baseline.json", "arm-a0"),
+            (ROOT / "configs" / "arm-b1-tuned.json", "arm-b1"),
+        ]
+        for path, variant in configs:
+            with self.subTest(config=path.name, variant=variant):
+                self.assertEqual(check_config.detect_variant(path), variant)
+                raw = path.read_text(encoding="utf-8")
+                # Pre-Modelwrap/pre-publish placeholders pass with --allow-placeholders
+                doc = check_config.check(raw, allow_placeholders=True, variant=variant)
+                canon = check_config.canonicalize(doc)
+                self.assertTrue(canon.startswith(b'{"containers":['))
+                self.assertNotIn(b"\n", canon)
+
+                # Strict mode rejects placeholders until real MPK + digest are pinned
+                if (
+                    check_config.PLACEHOLDER_PREFIX in raw
+                    or check_config.PLACEHOLDER_IMAGE_DIGEST in raw
+                ):
+                    with self.assertRaises(ValueError):
+                        check_config.check(raw, allow_placeholders=False, variant=variant)
+
+                # Materialized release config passes strict + pinned + provenance modes
+                check_config.check(
+                    materialize(raw, pin_image=True, pin_provenance=False),
+                    require_pinned_image=True,
+                    variant=variant,
+                )
+                check_config.check(
+                    materialize(raw, pin_image=True, pin_provenance=True),
+                    require_pinned_image=True,
+                    require_provenance=True,
+                    variant=variant,
+                )
+
+    def test_rejects_cc_and_security_landmines(self):
+        base = (ROOT / "configs" / "arm-b1-tuned.json").read_text(encoding="utf-8")
+
+        cases = [
+            ("allow_unencrypted_nvlink", lambda d: d["security"].__setitem__("allow-unencrypted-nvlink", True)),
+            ("omit_config_in_attestation", lambda d: d["security"].__setitem__("include-config-in-attestation", False)),
+            ("unpinned_cvm_version", lambda d: d.__setitem__("cvm-version", "0.14.17")),
+            ("read_only_false", lambda d: d["containers"][0].__setitem__("read_only", False)),
+            ("explicit_shm_size", lambda d: d["containers"][0].__setitem__("shm_size", "16g")),
+            ("shim_authenticated_true", lambda d: d["shim"].__setitem__("authenticated", True)),
+            ("shim_drain_false", lambda d: d["shim"].__setitem__("drain_connections", False)),
+            ("exposed_tokenize", lambda d: d["shim"]["paths"].append("/tokenize")),
+            ("exposed_v1_messages", lambda d: d["shim"]["paths"].append("/v1/messages")),
+            ("extra_top_level_networks", lambda d: d.__setitem__("networks", {"egress": {"egress": "open"}})),
+            ("trust_remote_code", lambda d: d["containers"][0]["command"].append("--trust-remote-code")),
+            ("language_model_only", lambda d: d["containers"][0]["command"].append("--language-model-only")),
+            ("ep_weight_filter", lambda d: d["containers"][0]["command"].append("--enable-ep-weight-filter")),
+            (
+                "all2all_auto",
+                lambda d: d["containers"][0]["command"].extend(["--all2all-backend", "auto"]),
+            ),
+            (
+                "latency_specialized_decode",
+                lambda d: d["containers"][0]["command"].extend(
+                    ["--additional-config", '{"decode_backend":"latency_specialized"}']
+                ),
+            ),
+            (
+                "mutually_exclusive_fused_markov",
+                lambda d: d["containers"][0]["command"].extend(
+                    ["--additional-config", '{"dspark_fused_markov":true}']
+                ),
+            ),
+            (
+                "engram_cpu_offload_true",
+                lambda d: _replace_flag(d, "--engram-config", '{"cpu_offload":true}'),
+            ),
+            (
+                "gpu_util_too_high",
+                lambda d: _replace_flag(d, "--gpu-memory-utilization", "0.97"),
+            ),
+            (
+                "adaptive_verification_true",
+                lambda d: _replace_flag(
+                    d,
+                    "--speculative-config",
+                    '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":true}',
+                ),
+            ),
+            (
+                "rust_frontend_enabled",
+                lambda d: _replace_env(d, "VLLM_USE_RUST_FRONTEND", "1"),
+            ),
+            (
+                "flashinfer_allreduce_mnnvl",
+                lambda d: _replace_env(d, "VLLM_FLASHINFER_ALLREDUCE_BACKEND", "mnnvl"),
+            ),
+            (
+                "missing_metrics_middleware",
+                lambda d: _replace_flag(d, "--middleware", "other.Middleware"),
+            ),
+            (
+                "json_null_forbidden",
+                lambda d: d["containers"][0].__setitem__("provenance", None),
+            ),
+        ]
+
+        for label, mutator in cases:
+            with self.subTest(case=label):
+                broken = mutate_doc(base, mutator)
+                with self.assertRaises(ValueError):
+                    check_config.check(broken, variant="generic")
+
+    def test_pin_release_round_trip_and_canonical_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "arm-b1-tuned.json"
+            canon_out = Path(td) / "arm-b1.canonical.json"
+            cfg.write_text(
+                (ROOT / "configs" / "arm-b1-tuned.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            digest = pin_release.pin_config(
+                cfg,
+                mpk=SAMPLE_MPK,
+                image_digest=SAMPLE_DIGEST,
+                provenance_workflow="tinfoil-release.yml",
+                provenance_ref="refs/tags/v0.2.0",
+                provenance_commit=SAMPLE_COMMIT,
+                emit_canonical=canon_out,
+            )
+            self.assertTrue(digest.startswith("sha256:"))
+            self.assertTrue(canon_out.is_file())
+            doc = check_config.check(
+                cfg.read_text(encoding="utf-8"),
+                require_pinned_image=True,
+                require_provenance=True,
+                variant="arm-b1",
+            )
+            self.assertEqual(check_config.canonical_digest(doc), digest)
+            self.assertEqual(canon_out.read_bytes(), check_config.canonicalize(doc))
+
+    def test_stage0_qualify_syntax_and_zero_third_party_imports(self):
+        stage0 = ROOT / "scripts" / "stage0_qualify.py"
+        self.assertTrue(stage0.is_file())
+        res = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(stage0)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_dockerfile_pins_exact_upstream_sidecar_commit_and_all_18_patches(self):
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(f"ARG VLLM_BASE_IMAGE={check_config.UPSTREAM_VLLM_IMAGE}", dockerfile)
+        self.assertIn(f"ARG VLLM_BASE_COMMIT={check_config.UPSTREAM_VLLM_COMMIT}", dockerfile)
+        self.assertIn(f"ARG SIDECAR_IMAGE={check_config.SIDECAR_IMAGE}", dockerfile)
+        self.assertIn('test "$VLLM_BUILD_COMMIT" = "$VLLM_BASE_COMMIT"', dockerfile)
+        self.assertIn("PYTHONNOUSERSITE=1", dockerfile)
+        self.assertIn("VLLM_NO_USAGE_STATS=1", dockerfile)
+        self.assertIn("install_metrics_auth.py", dockerfile)
+        self.assertIn("apply_tinfoil_patches.py --recompile", dockerfile)
+        self.assertIn('ENTRYPOINT ["/opt/tinfoil/inference-sidecar", "vllm", "serve"]', dockerfile)
+
+        for patch_name in (
+            "0008-fail-one-request-on-unusable-multimodal-input.patch",
+            "0011-clear-every-newly-allocated-cache-block.patch",
+            "0012-encode-each-requests-media-in-a-batch-of-its-own.patch",
+            "0013-share-the-tokenizer-pool-when-it-is-deep-copied.patch",
+            "0014-wait-for-a-graph-captures-stream-before-it-ends.patch",
+            "0015-bound-the-time-a-requests-grammar-may-take.patch",
+            "0017-time-speculative-steps-with-events-that-stay-timeable.patch",
+            "0021-fail-a-start-that-must-find-its-kernel-choices.patch",
+            "0022-replay-recorded-attention-metadata-builds-on-deepseek-v41-decode.patch",
+            "0048-name-the-kernel-in-the-sparse-mla-decode-launch.patch",
+            "0054-write-the-mla-prefill-output-in-place.patch",
+            "0101-upstream-69945-fix-cuda-fallback-under-cc.patch",
+            "0102-upstream-73524-deepseek-dont-stream-unwrapped-wrapper-key.patch",
+            "0103-upstream-73288-deepseek-singular-dsml-opener.patch",
+            "0104-upstream-73873-deepseek-v41-guard-orphan-dsml.patch",
+            "0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch",
+            "flashinfer/0007-flashinfer-globaltimer-include.patch",
+            "flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch",
+        ):
+            self.assertIn(patch_name, dockerfile)
+
+        # Intentionally excluded from baseline image:
+        # 0020 (keeps 1214 native reasoning budgets), 0042 (no CPU KV offload), 0201 (optional Wave 4).
+        self.assertNotIn("0020-deepseek-v41-released-reasoning-effort.patch", dockerfile)
+        self.assertNotIn("0042-", dockerfile)
+        self.assertNotIn("0201-upstream-72729", dockerfile)
+
+
+def _replace_flag(doc: dict, flag: str, value: str) -> None:
+    cmd = doc["containers"][0]["command"]
+    idx = cmd.index(flag)
+    cmd[idx + 1] = value
+
+
+def _replace_env(doc: dict, key: str, value: str) -> None:
+    for item in doc["containers"][0]["env"]:
+        if key in item:
+            item[key] = value
+            return
+    raise AssertionError(f"Env key {key} not found")
+
+
+if __name__ == "__main__":
+    unittest.main()

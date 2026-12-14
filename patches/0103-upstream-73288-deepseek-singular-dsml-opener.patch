@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vLLM Contributors <noreply@vllm.ai>
+Date: Thu, 10 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Fix singular DeepSeek V4/V4.1 DSML opener leaking into content (upstream #73288)
+
+Backport of vllm-project/vllm#73288 (vllm/ files only). Consumes singular
+malformed DSML openers (<｜DSML｜ call>, <｜DSML｜ tool_call>, <｜DSML｜tool_call>)
+only when followed by the invoke prefix, preventing leakage into content while
+preserving standalone literal mentions in ordinary prose.
+
+Drop when: upgrading to a vLLM release containing #73288.
+---
+
+diff --git a/vllm/parser/deepseek_v32.py b/vllm/parser/deepseek_v32.py
+index e7b9c9e377..cfe711fde4 100644
+--- a/vllm/parser/deepseek_v32.py
++++ b/vllm/parser/deepseek_v32.py
+@@ -29,6 +29,7 @@ from vllm.parser.deepseek_v4 import (
+     DSML_PARAM_START,
+     _dsml_arg_converter,
+     _dsml_arg_value_extender,
++    _invoke_prefixes,
+     _unwrap_wrapper_args,
+ )
+ from vllm.parser.engine.events import EventType
+@@ -58,7 +59,9 @@ def deepseek_v32_config() -> ParserEngineConfig:
+         terminals={
+             "TOOL_START": DSML_FUNC_START,
+             "TOOL_END": DSML_FUNC_END,
+-            "INVOKE_PREFIX": DSML_INVOKE_PREFIX,
++            "INVOKE_PREFIX": _invoke_prefixes(
++                DSML_INVOKE_PREFIX, f"<{_DSML}function_call>", f"<{_DSML}tool_call>"
++            ),
+             "INVOKE_NAME_END": DSML_INVOKE_NAME_END,
+             "INVOKE_END": DSML_INVOKE_END,
+             "PARAM_START": DSML_PARAM_START,
+diff --git a/vllm/parser/deepseek_v4.py b/vllm/parser/deepseek_v4.py
+index 6ce2db8a09..867982bff8 100644
+--- a/vllm/parser/deepseek_v4.py
++++ b/vllm/parser/deepseek_v4.py
+@@ -228,6 +228,18 @@ def _unwrap_wrapper_args(
+     return args_json
+ 
+ 
++def _invoke_prefixes(invoke_prefix: str, *malformed_openers: str) -> tuple[str, ...]:
++    """Consume a malformed opener only when followed by the invoke prefix."""
++    return (
++        invoke_prefix,
++        *(
++            f"{opener}{gap}{invoke_prefix}"
++            for opener in malformed_openers
++            for gap in ("", "\n", "\r\n", " ")
++        ),
++    )
++
++
+ @functools.cache
+ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
+     return ParserEngineConfig(
+@@ -239,7 +251,9 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
+             "THINK_END": DSML_THINK_END,
+             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
+             "TOOL_END": DSML_TOOL_END,
+-            "INVOKE_PREFIX": DSML_INVOKE_PREFIX,
++            "INVOKE_PREFIX": _invoke_prefixes(
++                DSML_INVOKE_PREFIX, f"<{_DSML}tool_call>"
++            ),
+             "INVOKE_NAME_END": DSML_INVOKE_NAME_END,
+             "INVOKE_END": DSML_INVOKE_END,
+             "PARAM_START": DSML_PARAM_START,
+diff --git a/vllm/parser/deepseek_v41.py b/vllm/parser/deepseek_v41.py
+index d2d8d5fd28..4be66575ec 100644
+--- a/vllm/parser/deepseek_v41.py
++++ b/vllm/parser/deepseek_v41.py
+@@ -9,6 +9,7 @@ from vllm.parser.deepseek_v4 import (
+     DeepSeekV4Parser,
+     _dsml_arg_converter,
+     _dsml_arg_value_extender,
++    _invoke_prefixes,
+     _param_patterns,
+     deepseek_v4_config,
+ )
+@@ -50,6 +51,12 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
+             # terminal_overrides keeps a single TOOL_START spelling because
+             # token_id_terminals below reuses it; add the variants only here.
+             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
++            "INVOKE_PREFIX": _invoke_prefixes(
++                DSML_INVOKE_PREFIX,
++                "<｜DSML｜ call>",
++                "<｜DSML｜ tool_call>",
++                "<｜DSML｜tool_call>",
++            ),
+         },
+         token_id_terminals={
+             key: terminal_overrides.get(key, value)
