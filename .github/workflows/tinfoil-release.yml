@@ -154,11 +154,13 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
           if [[ "$IS_RELEASE_TAG" == "true" ]]; then
+            RELEASE_NOTES="$(printf '%s\n' \
+              "Image: \`ghcr.io/mapleprivacylabs/inference-deepseek@${DIGEST}\`" \
+              "Canonical JSON digest (SEV-SNP HOST_DATA): \`${CANON_SHA}\`" \
+              "Provenance: \`${GITHUB_REPOSITORY}\` workflow \`tinfoil-release.yml\` @ \`${REF}\` (\`${COMMIT}\`)")"
             gh release create "$REF_NAME" \
               "$OUT_CFG" \
               "$OUT_CANON" \
               --title "$REF_NAME" \
-              --notes "Image: \`ghcr.io/mapleprivacylabs/inference-deepseek@${DIGEST}\`
-Canonical JSON digest (SEV-SNP HOST_DATA): \`${CANON_SHA}\`
-Provenance: \`${GITHUB_REPOSITORY}\` workflow \`tinfoil-release.yml\` @ \`${REF}\` (\`${COMMIT}\`)"
+              --notes "$RELEASE_NOTES"
           fi
