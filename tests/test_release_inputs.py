@@ -70,6 +70,7 @@ class ReleaseInputs(unittest.TestCase):
             (ROOT / "configs" / "arm-w4a-tp4-champ-baked.json", "generic"),
             (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "generic"),
             (ROOT / "configs" / "arm-w5b-dep4-fallback.json", "generic"),
+            (ROOT / "configs" / "arm-w5b-dep4-v2-k3-mbt16k.json", "generic"),
             (ROOT / "configs" / "arm-w6a-tp8.json", "generic"),
             (ROOT / "configs" / "arm-w6b-dep8-megamoe.json", "generic"),
         ]
