@@ -149,6 +149,7 @@ REQUIRED_ENV = {
 
 OPTIONAL_ALLOWED_ENV_KEYS = {
     "VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE",
+    "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
     "VLLM_FLASHINFER_ALLREDUCE_BACKEND",
     "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
 }
@@ -395,6 +396,7 @@ def check(
     require_pinned_image: bool = False,
     require_provenance: bool = False,
     allow_placeholders: bool = False,
+    allow_autotune_capture: bool = False,
     variant: str = "generic",
 ) -> dict[str, Any]:
     """Raise ValueError unless `config_text` satisfies all DS4.1 B300 CC invariants."""
@@ -566,6 +568,13 @@ def check(
         "VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE"
     ] not in ("0", "1"):
         raise ValueError("VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE must be '0' or '1'")
+    if "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR" in env_map:
+        cache_dir = env_map["VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"]
+        if not cache_dir.startswith("/opt/maple/autotune/"):
+            raise ValueError(
+                "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR must live under /opt/maple/autotune/ "
+                f"(never /root or /tmp tmpfs which shadow image files), got {cache_dir!r}"
+            )
     if "VLLM_RANDOMIZE_DP_DUMMY_INPUTS" in env_map and env_map[
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS"
     ] not in ("0", "1"):
@@ -663,6 +672,20 @@ def check(
     missing_bools = required_booleans - booleans
     if missing_bools:
         raise ValueError(f"Missing required boolean CLI flags: {sorted(missing_bools)}")
+
+    # FlashInfer autotune guard: prevents accidental 75-90m cold autotune inside Prod CVMs.
+    if "--no-enable-flashinfer-autotune" not in booleans:
+        has_prebaked = (
+            env_map.get("VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE") == "1"
+            and "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR" in env_map
+        )
+        if not has_prebaked and not allow_autotune_capture:
+            raise ValueError(
+                "Omitting --no-enable-flashinfer-autotune requires BOTH "
+                "VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE=1 and "
+                "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/opt/maple/autotune/... "
+                "(or --allow-autotune-capture for ephemeral --debug capture)"
+            )
 
     # --engram-config: MUST explicitly disable CPU offload (crashes under CC without UVA).
     engram_cfg = json.loads(_require_single_flag(flags, "--engram-config"))
@@ -833,6 +856,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Require pinned containers[0].provenance.github build attestation metadata.",
     )
     parser.add_argument(
+        "--allow-autotune-capture",
+        action="store_true",
+        help="Permit omitting --no-enable-flashinfer-autotune without pre-baked cache (ephemeral --debug capture only).",
+    )
+    parser.add_argument(
         "--emit-canonical",
         type=Path,
         default=None,
@@ -853,6 +881,7 @@ def main(argv: list[str] | None = None) -> None:
             require_pinned_image=args.require_pinned_image,
             require_provenance=args.require_provenance,
             allow_placeholders=args.allow_placeholders,
+            allow_autotune_capture=args.allow_autotune_capture,
             variant=variant,
         )
     except ValueError as err:

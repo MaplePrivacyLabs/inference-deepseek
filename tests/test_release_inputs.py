@@ -227,6 +227,38 @@ class ReleaseInputs(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_config.check(broken, variant="generic")
 
+    def test_prebaked_flashinfer_autotune_cache_guard(self):
+        base = (ROOT / "configs" / "arm-w2b-mega-nvfp4.json").read_text(encoding="utf-8")
+
+        def enable_prebaked(d: dict) -> None:
+            d["containers"][0]["command"].remove("--no-enable-flashinfer-autotune")
+            d["containers"][0]["env"].append({"VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE": "1"})
+            d["containers"][0]["env"].append(
+                {"VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": "/opt/maple/autotune/103a"}
+            )
+
+        # Pre-baked ROFS cache passes strict mode
+        check_config.check(mutate_doc(base, enable_prebaked), require_pinned_image=True)
+
+        # Shadowed /root tmpfs path is rejected
+        def bad_tmpfs_dir(d: dict) -> None:
+            enable_prebaked(d)
+            _replace_env(d, "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", "/root/.cache/vllm/flashinfer")
+
+        with self.assertRaises(ValueError):
+            check_config.check(mutate_doc(base, bad_tmpfs_dir), require_pinned_image=True)
+
+        # Omitting --no-enable-flashinfer-autotune without REQUIRE_CACHE=1 is rejected unless capture mode
+        def unguarded_autotune(d: dict) -> None:
+            d["containers"][0]["command"].remove("--no-enable-flashinfer-autotune")
+
+        capture_doc = mutate_doc(base, unguarded_autotune)
+        with self.assertRaises(ValueError):
+            check_config.check(capture_doc, require_pinned_image=True)
+        check_config.check(
+            capture_doc, require_pinned_image=True, allow_autotune_capture=True
+        )
+
     def test_pin_release_round_trip_and_canonical_output(self):
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td) / "arm-b1-tuned.json"
