@@ -441,9 +441,9 @@ def check(
     elif gpus == 8:
         if doc["cpus"] not in (120, 128):
             raise ValueError(f"Expected cpus in {{120, 128}} for 8x B300 CVM, got {doc['cpus']!r}")
-        if doc["memory"] not in (524288, 1048576, 1572864):
+        if doc["memory"] not in (524288, 786432, 1048576, 1966080):
             raise ValueError(
-                f"Expected memory in {{524288, 1048576, 1572864}} for 8x B300 CVM, got {doc['memory']!r}"
+                f"Expected memory in {{524288, 786432, 1048576, 1966080}} for 8x B300 CVM, got {doc['memory']!r}"
             )
 
     # Security block: mandatory for 0.15.9+gpu FORMAT_V3 attestation and encrypted NVLink.
