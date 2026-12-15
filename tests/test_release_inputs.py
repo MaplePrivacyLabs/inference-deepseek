@@ -222,12 +222,41 @@ class ReleaseInputs(unittest.TestCase):
                 "dep_wrong_all2all_backend",
                 lambda d: _replace_flag(d, "--all2all-backend", "auto"),
             ),
+            (
+                "dep_ep_weight_filter_corrupts_dspark_draft",
+                lambda d: d["containers"][0]["command"].append("--enable-ep-weight-filter"),
+            ),
+            (
+                "dep_tp1_flashinfer_autotune_require_cache_forbidden",
+                lambda d: d["containers"][0]["env"].append(
+                    {"VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE": "1"}
+                ),
+            ),
+            (
+                "dep_rpc_timeout_non_numeric",
+                lambda d: d["containers"][0]["env"].append({"VLLM_RPC_TIMEOUT": "600s"}),
+            ),
+            (
+                "dep_rpc_timeout_too_low",
+                lambda d: d["containers"][0]["env"].append({"VLLM_RPC_TIMEOUT": "500"}),
+            ),
+            (
+                "dep_rpc_timeout_too_high",
+                lambda d: d["containers"][0]["env"].append({"VLLM_RPC_TIMEOUT": "99999999"}),
+            ),
         ]
         for label, mutator in dep_cases:
             with self.subTest(case=label):
                 broken = mutate_doc(dep_base, mutator)
                 with self.assertRaises(ValueError):
                     check_config.check(broken, variant="generic")
+
+        # VLLM_RPC_TIMEOUT=600000 is cleanly accepted (used for 8-rank DEP8 cold CC init).
+        with_rpc_timeout = mutate_doc(
+            dep_base,
+            lambda d: d["containers"][0]["env"].append({"VLLM_RPC_TIMEOUT": "600000"}),
+        )
+        check_config.check(with_rpc_timeout, require_pinned_image=True, variant="generic")
 
     def test_prebaked_flashinfer_autotune_cache_guard(self):
         base = (ROOT / "configs" / "arm-w2b-mega-nvfp4.json").read_text(encoding="utf-8")

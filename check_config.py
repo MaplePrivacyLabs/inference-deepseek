@@ -152,6 +152,7 @@ OPTIONAL_ALLOWED_ENV_KEYS = {
     "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
     "VLLM_FLASHINFER_ALLREDUCE_BACKEND",
     "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
+    "VLLM_RPC_TIMEOUT",
 }
 
 EXPECTED_PUBLIC_PATHS = [
@@ -165,7 +166,10 @@ EXPECTED_PUBLIC_PATHS = [
 # Explicit DeepSeek-V4.1-Flash-1214 B300 CC landmines:
 # - --trust-remote-code: never execute unattested runtime code inside enclave.
 # - --language-model-only: Maple keeps DeepSeek-ViT enabled (protected by 0008+0012).
-# - --enable-ep-weight-filter: silently drops DSpark draft experts on EP ranks >0 (#70841).
+# - --enable-ep-weight-filter: silently zeroes 75%-87.5% of DSpark's 128 draft
+#   experts on EP ranks >0 in v0.35.0 (adapt_draft_model_config leaves
+#   n_routed_experts=384, so DefaultModelLoader filters mtp.*.ffn.experts.* using
+#   target rank ranges instead of 128-expert draft ranges; #70841).
 # - --kv-offloading-size / --kv-transfer-config: encrypted PCIe offload penalty.
 FORBIDDEN_CLI_FLAGS = {
     "--trust-remote-code",
@@ -579,6 +583,12 @@ def check(
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS"
     ] not in ("0", "1"):
         raise ValueError("VLLM_RANDOMIZE_DP_DUMMY_INPUTS must be '0' or '1'")
+    if "VLLM_RPC_TIMEOUT" in env_map:
+        rpc_raw = env_map["VLLM_RPC_TIMEOUT"]
+        if not rpc_raw.isdigit() or not (10_000 <= int(rpc_raw) <= 3_600_000):
+            raise ValueError(
+                f"VLLM_RPC_TIMEOUT must be an integer millisecond string in [10000, 3600000], got {rpc_raw!r}"
+            )
 
     # Command / CLI flags.
     command = container.get("command")
@@ -640,6 +650,11 @@ def check(
     if tp_size == 1 and "--enable-batch-sharded-sampling" in booleans:
         raise ValueError(
             "--enable-batch-sharded-sampling raises ValueError when tp_size == 1 (vllm.py:3561)"
+        )
+    if tp_size == 1 and env_map.get("VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE") == "1":
+        raise ValueError(
+            "VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE=1 is incompatible with tp_size == 1 (DEP4/DEP8) "
+            "because world_size==1 selects autotune_v2, which collides with patch 0021; keep --no-enable-flashinfer-autotune"
         )
 
     attn_backend = _require_single_flag(flags, "--attention-backend")
