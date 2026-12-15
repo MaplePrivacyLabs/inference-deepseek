@@ -857,7 +857,7 @@ def check_multiturn_stability(base_url: str, model: str, api_key: str) -> dict[s
             payload={
                 "model": model,
                 "reasoning_effort": "low",
-                "max_tokens": 1024,
+                "max_tokens": 2048,
                 "temperature": DEFAULT_TEMPERATURE,
                 "top_p": DEFAULT_TOP_P,
                 "messages": messages,
@@ -870,7 +870,11 @@ def check_multiturn_stability(base_url: str, model: str, api_key: str) -> dict[s
         reasoning = _extract_reasoning(msg).strip()
         finish = choice.get("finish_reason")
 
-        assert finish == "stop", f"multi-turn #{i} expected finish_reason='stop', got {finish!r}"
+        assert finish == "stop", (
+            f"multi-turn #{i} expected finish_reason='stop', got {finish!r} "
+            f"(content_len={len(content)}, reasoning_len={len(reasoning)}, "
+            f"tail={content[-120:]!r})"
+        )
         assert len(content) >= 10, f"multi-turn #{i} suspiciously short/truncated: {content!r}"
         rep_c = detect_repetition_loop(content)
         rep_r = detect_repetition_loop(reasoning)
