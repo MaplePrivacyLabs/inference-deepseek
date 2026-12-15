@@ -439,8 +439,8 @@ def check(
         if doc["memory"] != 786432:
             raise ValueError(f"Expected memory 786432 (768 GiB) for 4x B300 CVM, got {doc['memory']!r}")
     elif gpus == 8:
-        if doc["cpus"] not in (112, 120):
-            raise ValueError(f"Expected cpus in {{112, 120}} for 8x B300 CVM, got {doc['cpus']!r}")
+        if doc["cpus"] not in (120, 128):
+            raise ValueError(f"Expected cpus in {{120, 128}} for 8x B300 CVM, got {doc['cpus']!r}")
         if doc["memory"] not in (524288, 1048576, 1572864):
             raise ValueError(
                 f"Expected memory in {{524288, 1048576, 1572864}} for 8x B300 CVM, got {doc['memory']!r}"
