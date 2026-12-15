@@ -23,7 +23,7 @@ bytecode precompilation via `scripts/apply_tinfoil_patches.py`:
 - **11 Tinfoil `v0.35.0` `vllm/` patches:** `0008` (per-request MM failure isolation), `0011` (unconditional KV cache block zeroing), `0012` (per-request MM encoder batching), `0013` (shared tokenizer pool), `0014` (CUDA graph stream sync), `0015` (bounded grammar compilation time), `0017` (CC-safe spec-decode events), `0021` (fail closed on missing FlashInfer autotune cache when required), `0022` (CUDA-graph-recorded decode attention metadata for stock FlashMLA), `0048` (explicit `trtllm-gen` sparse MLA decode backend), `0054` (in-place MLA prefill output).
 - **5 upstream vLLM cherry-picks:** `0101` (`#69945` CC `.cuda()` `memory_format` keyword fix), `0102` (`#73524` unwrapped DSML wrapper-key holdback), `0103` (`#73288` singular DSML openers), `0104` (`#73873` orphan DSML guard), `0105` (`#73387` 4 MiB tool-schema expansion cap).
 - **2 Tinfoil FlashInfer `0.7.6.post1` patches:** `flashinfer/0007` (globaltimer include), `flashinfer/0016` (autotuner profiling graph MemPool lifecycle).
-- **Staged for optional Wave-4 A/B (`patches/optional-wave4/`, not in baseline):** `0201` (`#72729` parallel Rust tokenization).
+- **Rejected experimental patch:** `0201` (`#72729` parallel Rust tokenization) was permanently removed after Wave 4 load testing proved its global Rayon thread-pool fan-out caused a 343s frontend livelock under concurrent 134K agentic prompts at `10 RPS`.
 
 ## Configuration Arms
 
@@ -31,25 +31,16 @@ All configurations target Tinfoil `0.15.9+gpu` canonical JSON (`FORMAT_V3`),
 with `read_only: true`, omitted `shm_size` (auto 50% RAM = 384 GiB), airgapped
 enclave (no egress), and `allow-unencrypted-nvlink: false`:
 
-- **Wave 1 (Baseline vs Tuned TP4):**
-  - `configs/arm-a0-baseline.json` (initial `tinfoil-config.json`): Hardened 4x B300 TP4 CC baseline (`FLASHMLA_SPARSE_DSV41`, `fp8_ds_mla`, `seqs=64`, `mbt=8192`, `util=0.90`, `FULL_AND_PIECEWISE` prefill graphs `512..8192` + `0022`, `prefill-schedule-interval=4`, static DSpark `k=5`, `--no-enable-flashinfer-autotune` until champion cache is baked).
-  - `configs/arm-b1-tuned.json`: Primary tuned 4x B300 TP4 candidate adding MXFP4 indexer K cache (`--attention-config '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'`), `--no-swa-bounded-replay`, `--async-scheduling`, `--enable-batch-sharded-sampling`, `seqs=256`, `mbt=16384` (prefill graphs `512..16384`), `util=0.92`, and dynamic DSpark tiers `[[1,32,5],[33,96,3],[97,192,2],[193,256,1]]`.
-- **Wave 2 (4x B300 TP4 Hybrid & Attention Backends — default `swa_bounded_replay=True`, `mbt=8192`, `seqs=128`, `util=0.92`, DynSD `[[1,64,5],[65,128,3]]`):**
-  - `configs/arm-w2a-hybrid-sparse.json`: Best-of-both hybrid (`FLASHMLA_SPARSE_DSV41` + `fp8_ds_mla` + `0022` + MXFP4 indexer + `--async-scheduling` + `--enable-batch-sharded-sampling`).
-  - `configs/arm-w2b-mega-nvfp4.json`: 1-variable diff from `arm-w2a-hybrid-sparse.json` -> `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` (288 B NVFP4 compressed KV) + `0022`.
-  - `configs/arm-w2c-flashinfer-fp8.json`: `FLASHINFER_MLA_SPARSE_DSV41` + `fp8` + `deep_select` (omits `0022` metadata graph replay).
-  - `configs/arm-w2d-mega-fp8.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `fp8_ds_mla` + `0022` (apple-to-apple kernel comparison).
-- **Wave 3 (4x B300 TP4 DSpark & Sampling — built on Champion `W2B` `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla`):**
-  - `configs/arm-w3a-w2b-fused-markov.json`: 1-variable swap from `W2B` — drops `--enable-batch-sharded-sampling` and adds `--additional-config '{"dspark_fused_markov":true}'` (`seqs=128`, DynSD `[[1,64,5],[65,128,3]]`).
-  - `configs/arm-w3b-w2b-dynsd-192.json`: Champion `W2B` (`--enable-batch-sharded-sampling`) + `--max-num-seqs 192` + 3-tier DynSD `[[1,32,5],[33,96,3],[97,192,2]]`.
-- **Wave 4A (Combined TP4 Champion + Pre-Baked SM103a FlashInfer Autotune + Patch `0201` Parallel Tokenization):**
-  - `configs/arm-w4a-tp4-champ-baked.json`: Combines `W3A` (`dspark_fused_markov: true`) + `W3B` (`seqs=144`, 3-tier DynSD `[[1,32,5],[33,96,3],[97,144,2]]`) + pre-baked SM103a FlashInfer autotune (`VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/opt/maple/autotune/0.7.6.post1/103a`, `VLLM_FLASHINFER_AUTOTUNE_REQUIRE_CACHE=1`, 231 tuned ops across all 4 TP ranks).
-- **Wave 5 (4x B300 DEP4: `TP1 + DP4 + EP4` + `nvfp4_ds_mla`):**
-  - `configs/arm-w5a-dep4-megamoe.json`: `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` + `deep_gemm_mega_moe` + `--all2all-backend allgather_reducescatter` + `embedding_across_dp: true` + `dspark_fused_markov: true` + `seqs=128/rank` + static DSpark `k=5`.
-  - `configs/arm-w5b-dep4-fallback.json`: Same DEP4 layout without `deep_gemm_mega_moe` (CC fallback).
-- **Wave 6 (8x B300 `titanium-5`: `112` vCPU / `1572864` MiB + `nvfp4_ds_mla`):**
-  - `configs/arm-w6a-tp8.json`: 8x B300 `TP8` (`FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` + `0022` + DynSD).
-  - `configs/arm-w6b-dep8-megamoe.json`: 8x B300 `DEP8` (`TP1 + DP8 + EP8` + `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` + `deep_gemm_mega_moe`).
+- **Production Champion (`tinfoil-config.json` = `configs/arm-w5a-dep4-megamoe.json`, 4x B300 `DEP4`):**
+  - `TP1 + DP4 + EP4` (`56` vCPU / `768 GiB` RAM / `4×B300`), `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` (`277.3M` aggregate KV tokens, `57.7×` All-DS peak) + `mxfp4` indexer + `deep_gemm_mega_moe` + `--all2all-backend allgather_reducescatter` + `embedding_across_dp: true` + `dspark_fused_markov: true` + `0022` + `swa_bounded_replay=True` + static DSpark `k=5` + `mbt=8192` + `seqs=128/rank` (`512` total) + `--long-prefill-token-threshold 4096` + `--prefill-schedule-interval 4` + `--no-enable-flashinfer-autotune` (clean 18-patch stack without `0201`).
+  - Paired with OpenSecret CC-safe sticky `X-data-parallel-rank: hash(account, session) % 4` (stripping untrusted client headers; leaving stateless helpers unpinned for least-loaded `DPLBAsyncMPClient` dispatch). Deployable as `1×DEP4` or N+1 HA `2×DEP4` on an 8x B300 host.
+- **Historical Hill-Climb Benchmark Arms (`configs/`):**
+  - **Wave 1 (`TP4` Baseline vs Tuned):** `arm-a0-baseline.json` (`FLASHMLA_SPARSE_DSV41`, `fp8_ds_mla`, `seqs=64`), `arm-b1-tuned.json` (historical record of `--no-swa-bounded-replay`, now blocked on all new arms by `check_config.py`).
+  - **Wave 2 (`TP4` Attention/KV Ablation):** `arm-w2a-hybrid-sparse.json`, `arm-w2b-mega-nvfp4.json` (`FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` TP4 winner), `arm-w2c-flashinfer-fp8.json`, `arm-w2d-mega-fp8.json`.
+  - **Wave 3 (`TP4` DSpark & Batch):** `arm-w3a-w2b-fused-markov.json`, `arm-w3b-w2b-dynsd-192.json`.
+  - **Wave 4A (`TP4` Champion + Pre-Baked SM103a FlashInfer Autotune):** `arm-w4a-tp4-champ-baked.json` (`seqs=144`, 3-tier DynSD `5/3/2`, fail-closed `/opt/maple/autotune/0.7.6.post1/103a`).
+  - **Wave 4B/5 (`DEP4` Ablations):** `arm-w5a-dep4-megamoe.json` (**Production Champion**), `arm-w5b-dep4-fallback.json` (non-MegaMoE fallback), `arm-w5b-dep4-v2-k3-mbt16k.json` (`k=3`, `mbt=16384`, `seqs=192`), `arm-w5c-dep4-v3-k5-mbt16k.json` (`k=5`, `mbt=16384`, `seqs=192`).
+  - **Wave 5/6 (`8×B300`: `120` vCPU / `1048576` MiB):** `arm-w6a-tp8.json` (`TP8`), `arm-w6b-dep8-megamoe.json` (`DEP8`, `871.3M` KV, `47.7K tok/s` synthetic `kperf`, beaten by `2×DEP4` `1.8–2.0×` on real 134K agentic SLO due to 8-rank lockstep EP barrier).
 
 ## Local Validation & Canonicalization
 

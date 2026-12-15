@@ -58,7 +58,7 @@ def mutate_doc(config_text: str, fn) -> str:
 class ReleaseInputs(unittest.TestCase):
     def test_all_committed_configs_pass_placeholder_strict_and_provenance_modes(self):
         configs = [
-            (ROOT / "tinfoil-config.json", "arm-a0"),
+            (ROOT / "tinfoil-config.json", "dep4-champion"),
             (ROOT / "configs" / "arm-a0-baseline.json", "arm-a0"),
             (ROOT / "configs" / "arm-b1-tuned.json", "arm-b1"),
             (ROOT / "configs" / "arm-w2a-hybrid-sparse.json", "generic"),
@@ -68,13 +68,18 @@ class ReleaseInputs(unittest.TestCase):
             (ROOT / "configs" / "arm-w3a-w2b-fused-markov.json", "generic"),
             (ROOT / "configs" / "arm-w3b-w2b-dynsd-192.json", "generic"),
             (ROOT / "configs" / "arm-w4a-tp4-champ-baked.json", "generic"),
-            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "generic"),
+            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "dep4-champion"),
             (ROOT / "configs" / "arm-w5b-dep4-fallback.json", "generic"),
             (ROOT / "configs" / "arm-w5b-dep4-v2-k3-mbt16k.json", "generic"),
             (ROOT / "configs" / "arm-w5c-dep4-v3-k5-mbt16k.json", "generic"),
             (ROOT / "configs" / "arm-w6a-tp8.json", "generic"),
             (ROOT / "configs" / "arm-w6b-dep8-megamoe.json", "generic"),
         ]
+        self.assertEqual(
+            (ROOT / "tinfoil-config.json").read_text(encoding="utf-8"),
+            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json").read_text(encoding="utf-8"),
+            "Root tinfoil-config.json must match the Production Champion DEP4 config",
+        )
         discovered = sorted((ROOT / "configs").glob("*.json"))
         self.assertEqual(
             [p.name for p in discovered],
@@ -293,31 +298,36 @@ class ReleaseInputs(unittest.TestCase):
 
     def test_pin_release_round_trip_and_canonical_output(self):
         with tempfile.TemporaryDirectory() as td:
-            cfg = Path(td) / "arm-b1-tuned.json"
-            canon_out = Path(td) / "arm-b1.canonical.json"
-            cfg.write_text(
-                (ROOT / "configs" / "arm-b1-tuned.json").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            digest = pin_release.pin_config(
-                cfg,
-                mpk=SAMPLE_MPK,
-                image_digest=SAMPLE_DIGEST,
-                provenance_workflow="tinfoil-release.yml",
-                provenance_ref="refs/tags/v0.2.0",
-                provenance_commit=SAMPLE_COMMIT,
-                emit_canonical=canon_out,
-            )
-            self.assertTrue(digest.startswith("sha256:"))
-            self.assertTrue(canon_out.is_file())
-            doc = check_config.check(
-                cfg.read_text(encoding="utf-8"),
-                require_pinned_image=True,
-                require_provenance=True,
-                variant="arm-b1",
-            )
-            self.assertEqual(check_config.canonical_digest(doc), digest)
-            self.assertEqual(canon_out.read_bytes(), check_config.canonicalize(doc))
+            for src_rel, variant in (
+                ("tinfoil-config.json", "dep4-champion"),
+                ("configs/arm-b1-tuned.json", "arm-b1"),
+            ):
+                with self.subTest(config=src_rel, variant=variant):
+                    cfg = Path(td) / Path(src_rel).name
+                    canon_out = Path(td) / f"{cfg.stem}.canonical.json"
+                    cfg.write_text(
+                        (ROOT / src_rel).read_text(encoding="utf-8"),
+                        encoding="utf-8",
+                    )
+                    digest = pin_release.pin_config(
+                        cfg,
+                        mpk=SAMPLE_MPK,
+                        image_digest=SAMPLE_DIGEST,
+                        provenance_workflow="tinfoil-release.yml",
+                        provenance_ref="refs/tags/v0.2.0",
+                        provenance_commit=SAMPLE_COMMIT,
+                        emit_canonical=canon_out,
+                    )
+                    self.assertTrue(digest.startswith("sha256:"))
+                    self.assertTrue(canon_out.is_file())
+                    doc = check_config.check(
+                        cfg.read_text(encoding="utf-8"),
+                        require_pinned_image=True,
+                        require_provenance=True,
+                        variant=variant,
+                    )
+                    self.assertEqual(check_config.canonical_digest(doc), digest)
+                    self.assertEqual(canon_out.read_bytes(), check_config.canonicalize(doc))
 
     def test_stage0_qualify_syntax_and_zero_third_party_imports(self):
         stage0 = ROOT / "scripts" / "stage0_qualify.py"

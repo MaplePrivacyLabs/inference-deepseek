@@ -187,7 +187,7 @@ ALLOWED_ATTENTION_BACKENDS = {
 
 ALLOWED_KV_CACHE_DTYPES = {"fp8_ds_mla", "fp8", "auto", "nvfp4_ds_mla"}
 
-VALID_VARIANTS = ("arm-a0", "arm-b1", "generic")
+VALID_VARIANTS = ("arm-a0", "arm-b1", "dep4-champion", "generic")
 
 VARIANT_SPECS: dict[str, dict[str, Any]] = {
     "arm-a0": {
@@ -236,6 +236,42 @@ VARIANT_SPECS: dict[str, dict[str, Any]] = {
                 [97, 192, 2],
                 [193, 256, 1],
             ],
+            "draft_sample_method": "probabilistic",
+            "rejection_sample_method": "block",
+            "enable_adaptive_verification": False,
+        },
+    },
+    "dep4-champion": {
+        "tp_size": 1,
+        "dp_size": 4,
+        "expert_parallel": True,
+        "max_model_len": "1048576",
+        "max_num_seqs": "128",
+        "max_num_batched_tokens": "8192",
+        "long_prefill_token_threshold": "4096",
+        "gpu_memory_utilization": "0.92",
+        "prefill_schedule_interval": "4",
+        "attention_backend": "FLASHMLA_MEGA_ATTN_DSV41",
+        "kv_cache_dtype": "nvfp4_ds_mla",
+        "attention_config": {
+            "indexer_kv_dtype": "mxfp4",
+            "indexer_sparse_logits": True,
+        },
+        "kernel_config": {
+            "moe_backend": "deep_gemm_mega_moe",
+            "sparse_indexer_topk_backend": "deep_select",
+        },
+        "additional_config": {
+            "dspark_fused_markov": True,
+        },
+        "randomize_dp_dummy_inputs": "1",
+        "no_swa_bounded_replay": False,
+        "async_scheduling": True,
+        "batch_sharded_sampling": False,
+        "prefill_capture_sizes": [512, 1024, 2048, 4096, 8192],
+        "dspark": {
+            "method": "dspark",
+            "num_speculative_tokens": 5,
             "draft_sample_method": "probabilistic",
             "rejection_sample_method": "block",
             "enable_adaptive_verification": False,
@@ -387,7 +423,8 @@ def _check_provenance(provenance: Any, *, required: bool) -> None:
 def detect_variant(config_path: Path) -> str:
     name = config_path.name
     mapping = {
-        "tinfoil-config.json": "arm-a0",
+        "tinfoil-config.json": "dep4-champion",
+        "arm-w5a-dep4-megamoe.json": "dep4-champion",
         "arm-a0-baseline.json": "arm-a0",
         "arm-b1-tuned.json": "arm-b1",
     }
@@ -821,6 +858,32 @@ def check(
         if actual_spec != spec["dspark"]:
             raise ValueError(
                 f"Variant {variant}: expected --speculative-config {spec['dspark']!r}, got {actual_spec!r}"
+            )
+        if "tp_size" in spec and tp_size != spec["tp_size"]:
+            raise ValueError(f"Variant {variant}: expected tp_size {spec['tp_size']}, got {tp_size}")
+        if "dp_size" in spec and dp_size != spec["dp_size"]:
+            raise ValueError(f"Variant {variant}: expected dp_size {spec['dp_size']}, got {dp_size}")
+        if "expert_parallel" in spec and ("--enable-expert-parallel" in booleans) != spec["expert_parallel"]:
+            raise ValueError(f"Variant {variant}: --enable-expert-parallel mismatch")
+        if "long_prefill_token_threshold" in spec:
+            actual_lpt = _require_single_flag(flags, "--long-prefill-token-threshold")
+            if actual_lpt != spec["long_prefill_token_threshold"]:
+                raise ValueError(
+                    f"Variant {variant}: expected --long-prefill-token-threshold {spec['long_prefill_token_threshold']!r}, got {actual_lpt!r}"
+                )
+        if "kernel_config" in spec:
+            actual_kernel = json.loads(_require_single_flag(flags, "--kernel-config"))
+            if actual_kernel != spec["kernel_config"]:
+                raise ValueError(
+                    f"Variant {variant}: expected --kernel-config {spec['kernel_config']!r}, got {actual_kernel!r}"
+                )
+        if "additional_config" in spec and additional_cfg != spec["additional_config"]:
+            raise ValueError(
+                f"Variant {variant}: expected --additional-config {spec['additional_config']!r}, got {additional_cfg!r}"
+            )
+        if "randomize_dp_dummy_inputs" in spec and env_map.get("VLLM_RANDOMIZE_DP_DUMMY_INPUTS") != spec["randomize_dp_dummy_inputs"]:
+            raise ValueError(
+                f"Variant {variant}: expected VLLM_RANDOMIZE_DP_DUMMY_INPUTS={spec['randomize_dp_dummy_inputs']!r}"
             )
 
     # Shim block.
