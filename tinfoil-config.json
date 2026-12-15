@@ -5,7 +5,7 @@
   "gpus": 4,
   "models": [
     {
-      "name": "deepseek-v4-1-flash",
+      "name": "deepseek-v4-1-flash-1214",
       "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214@8108c1f477ea07125394e8be834696f6f9b13cfe",
       "mpk": "a32857a913f560888491572272187314f064d6df64281b217d9c49b3b1687e55_510311346176_04379db7-d4f2-5a76-92b8-3b4f37b24ecc",
       "schema": 2
@@ -13,7 +13,7 @@
   ],
   "containers": [
     {
-      "name": "deepseek-v4-1-flash",
+      "name": "deepseek-v4-1-flash-1214",
       "image": "ghcr.io/mapleprivacylabs/inference-deepseek@sha256:a02b060727cb5a8ea83b9a831c074a3bd8c9dc847b461f0b167717df0bb32efd",
       "runtime": "nvidia",
       "read_only": true,
@@ -113,7 +113,7 @@
         "--model",
         "/tinfoil/mpk/mpk-a32857a913f560888491572272187314f064d6df64281b217d9c49b3b1687e55",
         "--served-model-name",
-        "deepseek-v4-1-flash",
+        "deepseek-v4-1-flash-1214",
         "--tokenizer-mode",
         "deepseek_v41",
         "--tensor-parallel-size",

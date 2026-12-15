@@ -187,6 +187,11 @@ ALLOWED_ATTENTION_BACKENDS = {
 
 ALLOWED_KV_CACHE_DTYPES = {"fp8_ds_mla", "fp8", "auto", "nvfp4_ds_mla"}
 
+ALLOWED_SERVED_MODEL_NAMES = {
+    "deepseek-v4-1-flash",
+    "deepseek-v4-1-flash-1214",
+}
+
 VALID_VARIANTS = ("arm-a0", "arm-b1", "dep4-champion", "generic")
 
 VARIANT_SPECS: dict[str, dict[str, Any]] = {
@@ -242,6 +247,7 @@ VARIANT_SPECS: dict[str, dict[str, Any]] = {
         },
     },
     "dep4-champion": {
+        "served_model_name": "deepseek-v4-1-flash-1214",
         "tp_size": 1,
         "dp_size": 4,
         "expert_parallel": True,
@@ -424,7 +430,6 @@ def detect_variant(config_path: Path) -> str:
     name = config_path.name
     mapping = {
         "tinfoil-config.json": "dep4-champion",
-        "arm-w5a-dep4-megamoe.json": "dep4-champion",
         "arm-a0-baseline.json": "arm-a0",
         "arm-b1-tuned.json": "arm-b1",
     }
@@ -502,8 +507,9 @@ def check(
     target_model = models[0]
     if not isinstance(target_model, dict):
         raise ValueError("models[0] must be an object")
+    served_model_name = target_model.get("name")
     if (
-        target_model.get("name") != "deepseek-v4-1-flash"
+        served_model_name not in ALLOWED_SERVED_MODEL_NAMES
         or target_model.get("repo") not in ALLOWED_TARGET_REPOS
     ):
         raise ValueError(f"Unexpected target model entry: {target_model!r}")
@@ -514,7 +520,7 @@ def check(
     target_hash = _check_mpk(
         target_model.get("mpk"),
         allow_placeholders=effective_allow_placeholders,
-        label="deepseek-v4-1-flash",
+        label=served_model_name,
     )
 
     # Containers block.
@@ -532,9 +538,9 @@ def check(
     if unknown_container:
         raise ValueError(f"Unexpected container keys: {sorted(unknown_container)}")
 
-    if container.get("name") != "deepseek-v4-1-flash":
+    if container.get("name") != served_model_name:
         raise ValueError(
-            f"Expected container name 'deepseek-v4-1-flash', got {container.get('name')!r}"
+            f"Expected container name {served_model_name!r} to match models[0].name, got {container.get('name')!r}"
         )
 
     image = container.get("image")
@@ -662,7 +668,7 @@ def check(
         )
 
     universal_value_flags = {
-        "--served-model-name": "deepseek-v4-1-flash",
+        "--served-model-name": served_model_name,
         "--tokenizer-mode": "deepseek_v41",
         "--safetensors-load-strategy": "prefetch",
         "--mm-encoder-tp-mode": "data",
@@ -858,6 +864,10 @@ def check(
         if actual_spec != spec["dspark"]:
             raise ValueError(
                 f"Variant {variant}: expected --speculative-config {spec['dspark']!r}, got {actual_spec!r}"
+            )
+        if "served_model_name" in spec and served_model_name != spec["served_model_name"]:
+            raise ValueError(
+                f"Variant {variant}: expected served model name {spec['served_model_name']!r}, got {served_model_name!r}"
             )
         if "tp_size" in spec and tp_size != spec["tp_size"]:
             raise ValueError(f"Variant {variant}: expected tp_size {spec['tp_size']}, got {tp_size}")

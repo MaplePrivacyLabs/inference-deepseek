@@ -31,7 +31,8 @@ All configurations target Tinfoil `0.15.9+gpu` canonical JSON (`FORMAT_V3`),
 with `read_only: true`, omitted `shm_size` (auto 50% RAM = 384 GiB), airgapped
 enclave (no egress), and `allow-unencrypted-nvlink: false`:
 
-- **Production Champion (`tinfoil-config.json` = `configs/arm-w5a-dep4-megamoe.json`, 4x B300 `DEP4`):**
+- **Production Champion (`tinfoil-config.json`, 4x B300 `DEP4`, served as `deepseek-v4-1-flash-1214`):**
+  - Based on `configs/arm-w5a-dep4-megamoe.json` with distinct served identity `--served-model-name deepseek-v4-1-flash-1214` (`models[0].name` & `containers[0].name`: `deepseek-v4-1-flash-1214`).
   - `TP1 + DP4 + EP4` (`56` vCPU / `768 GiB` RAM / `4×B300`), `FLASHMLA_MEGA_ATTN_DSV41` + `nvfp4_ds_mla` (`277.3M` aggregate KV tokens, `57.7×` All-DS peak) + `mxfp4` indexer + `deep_gemm_mega_moe` + `--all2all-backend allgather_reducescatter` + `embedding_across_dp: true` + `dspark_fused_markov: true` + `0022` + `swa_bounded_replay=True` + static DSpark `k=5` + `mbt=8192` + `seqs=128/rank` (`512` total) + `--long-prefill-token-threshold 4096` + `--prefill-schedule-interval 4` + `--no-enable-flashinfer-autotune` (clean 18-patch stack without `0201`).
   - Paired with OpenSecret CC-safe sticky `X-data-parallel-rank: hash(account, session) % 4` (stripping untrusted client headers; leaving stateless helpers unpinned for least-loaded `DPLBAsyncMPClient` dispatch). Deployable as `1×DEP4` or N+1 HA `2×DEP4` on an 8x B300 host.
 - **Historical Hill-Climb Benchmark Arms (`configs/`):**
@@ -68,7 +69,7 @@ tinfoil container config configs/arm-a0-baseline.json > /dev/null
    ```
 2. **Stage-0 live qualification** (never prints secrets; reads `VLLM_API_KEY` & `METRICS_API_KEY` from env):
    ```bash
-   python3 scripts/stage0_qualify.py --base-url "https://<endpoint>" --model deepseek-v4-1-flash
+   python3 scripts/stage0_qualify.py --base-url "https://<endpoint>" --model deepseek-v4-1-flash-1214
    ```
 3. **Production release:** Tag and push `vX.Y.Z` on `main`. `.github/workflows/tinfoil-release.yml`
    builds and pushes the reproducible image (`SOURCE_DATE_EPOCH=0`), publishes a

@@ -68,17 +68,26 @@ class ReleaseInputs(unittest.TestCase):
             (ROOT / "configs" / "arm-w3a-w2b-fused-markov.json", "generic"),
             (ROOT / "configs" / "arm-w3b-w2b-dynsd-192.json", "generic"),
             (ROOT / "configs" / "arm-w4a-tp4-champ-baked.json", "generic"),
-            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "dep4-champion"),
+            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json", "generic"),
             (ROOT / "configs" / "arm-w5b-dep4-fallback.json", "generic"),
             (ROOT / "configs" / "arm-w5b-dep4-v2-k3-mbt16k.json", "generic"),
             (ROOT / "configs" / "arm-w5c-dep4-v3-k5-mbt16k.json", "generic"),
             (ROOT / "configs" / "arm-w6a-tp8.json", "generic"),
             (ROOT / "configs" / "arm-w6b-dep8-megamoe.json", "generic"),
         ]
+        # Root tinfoil-config.json must match the Production Champion DEP4 config
+        # with the distinct 1214 served identity (`deepseek-v4-1-flash-1214`).
+        root_doc = json.loads((ROOT / "tinfoil-config.json").read_text(encoding="utf-8"))
+        w5a_doc = json.loads(
+            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json").read_text(encoding="utf-8")
+        )
+        w5a_doc["models"][0]["name"] = "deepseek-v4-1-flash-1214"
+        w5a_doc["containers"][0]["name"] = "deepseek-v4-1-flash-1214"
+        _replace_flag(w5a_doc, "--served-model-name", "deepseek-v4-1-flash-1214")
         self.assertEqual(
-            (ROOT / "tinfoil-config.json").read_text(encoding="utf-8"),
-            (ROOT / "configs" / "arm-w5a-dep4-megamoe.json").read_text(encoding="utf-8"),
-            "Root tinfoil-config.json must match the Production Champion DEP4 config",
+            root_doc,
+            w5a_doc,
+            "Root tinfoil-config.json must match Production Champion DEP4 with served identity deepseek-v4-1-flash-1214",
         )
         discovered = sorted((ROOT / "configs").glob("*.json"))
         self.assertEqual(
@@ -196,6 +205,14 @@ class ReleaseInputs(unittest.TestCase):
             (
                 "no_swa_bounded_replay_forbidden_on_new_arms",
                 lambda d: d["containers"][0]["command"].append("--no-swa-bounded-replay"),
+            ),
+            (
+                "mismatched_served_model_name",
+                lambda d: _replace_flag(d, "--served-model-name", "deepseek-v4-1-flash-1214"),
+            ),
+            (
+                "mismatched_container_name",
+                lambda d: d["containers"][0].__setitem__("name", "deepseek-v4-1-flash-1214"),
             ),
         ]
 
