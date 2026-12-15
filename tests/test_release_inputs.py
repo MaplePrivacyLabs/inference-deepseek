@@ -330,7 +330,7 @@ class ReleaseInputs(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
 
-    def test_dockerfile_pins_exact_upstream_sidecar_commit_and_all_19_patches(self):
+    def test_dockerfile_pins_exact_upstream_sidecar_commit_and_all_18_patches(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn(f"ARG VLLM_BASE_IMAGE={check_config.UPSTREAM_VLLM_IMAGE}", dockerfile)
         self.assertIn(f"ARG VLLM_BASE_COMMIT={check_config.UPSTREAM_VLLM_COMMIT}", dockerfile)
@@ -361,15 +361,16 @@ class ReleaseInputs(unittest.TestCase):
             "0103-upstream-73288-deepseek-singular-dsml-opener.patch",
             "0104-upstream-73873-deepseek-v41-guard-orphan-dsml.patch",
             "0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch",
-            "0201-upstream-72729-parallelize-deepseek-v41-tokenization.patch",
             "flashinfer/0007-flashinfer-globaltimer-include.patch",
             "flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch",
         ):
             self.assertIn(patch_name, dockerfile)
 
-        # Intentionally excluded: 0020 (keeps 1214 native reasoning budgets), 0042 (no CPU KV offload).
+        # Intentionally excluded: 0020 (keeps 1214 native reasoning budgets),
+        # 0042 (no CPU KV offload), 0201 (#72729 caused 343s frontend livelock at 10 RPS).
         self.assertNotIn("0020-deepseek-v41-released-reasoning-effort.patch", dockerfile)
         self.assertNotIn("0042-", dockerfile)
+        self.assertNotIn("0201-", dockerfile)
 
     def test_baked_sm103a_autotune_cache_valid_across_all_4_ranks(self):
         cache_dir = (

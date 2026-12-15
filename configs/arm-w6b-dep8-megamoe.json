@@ -107,6 +107,9 @@
         },
         {
           "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": "1"
+        },
+        {
+          "VLLM_RPC_TIMEOUT": "600000"
         }
       ],
       "command": [

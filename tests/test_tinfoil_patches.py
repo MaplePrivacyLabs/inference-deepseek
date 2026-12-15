@@ -38,10 +38,6 @@ ACTIVE_FLASHINFER_PATCHES = (
     "flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch",
 )
 
-OPTIONAL_PATCHES = (
-    "optional-wave4/0201-upstream-72729-parallelize-deepseek-v41-tokenization.patch",
-)
-
 SAMPLE_MODIFY = """diff --git a/vllm/sample.py b/vllm/sample.py
 index 1111111..2222222 100644
 --- a/vllm/sample.py
@@ -99,10 +95,10 @@ class TinfoilPatchApplier(unittest.TestCase):
             actual_hash = hashlib.sha256(target.read_bytes()).hexdigest()
             self.assertEqual(actual_hash, expected_hash, f"Checksum mismatch for {rel}")
             entries += 1
-        self.assertEqual(entries, 20)
+        self.assertEqual(entries, 19)
 
     def test_all_vendored_patches_parse_cleanly(self):
-        for rel in ACTIVE_VLLM_PATCHES + OPTIONAL_PATCHES:
+        for rel in ACTIVE_VLLM_PATCHES:
             with self.subTest(patch=rel):
                 patch_path = PATCHES_DIR / rel
                 self.assertTrue(patch_path.is_file(), f"Missing patch {rel}")

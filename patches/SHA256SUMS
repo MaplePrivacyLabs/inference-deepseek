@@ -16,5 +16,4 @@ c3a21eeda3c94c5d81ff7a5e969379b6848f4668ddee78f67d9cdeec09a05818  0104-upstream-
 ac9c432f4974f9c320918fba6a5aac7c10ec58ee7411f84102a05e6586afefa7  0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch
 78338471ee72604f49553cd6c94681797d980971e6bbae861093005c9201aca0  flashinfer/0007-flashinfer-globaltimer-include.patch
 8607b91383ce68867113228a58cdfc9082fb895cc38e78a64da509748570d521  flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch
-d872207bdb961d3dfa01d82b360a694e0769d61b39b5a8f089fd40ae546ddeb0  optional-wave4/0201-upstream-72729-parallelize-deepseek-v41-tokenization.patch
 a2513b503825100e03720ceb983365c431fa39d14acdddec7e802f26645324d0  LICENSE

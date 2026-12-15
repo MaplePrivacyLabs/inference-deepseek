@@ -52,11 +52,9 @@ Apply in strict lexicographical order. All `vllm/` patches live at the bundle ro
 
 ---
 
-## 2. Optional Wave-4 Patch (`optional-wave4/`, NOT in baseline Arm A)
+## 2. Rejected Experimental Patch (DO NOT RE-ADD)
 
-| Patch | Upstream PR | Purpose | Dependency & Risk Notes |
-|---|---|---|---|
-| `optional-wave4/0201-upstream-72729-parallelize-deepseek-v41-tokenization.patch` | `#72729` | Parallelize long plain-text chunk tokenization (`>= 1024` chars) via Rust `tokenizers` batch API for DeepSeek V4/V4.1 | **Requires `0105` applied first** (rebased cleanly on top of `0105`, preserving `_MAX_REFERENCED_TOOL_SCHEMA_BYTES` and `_add_updated_tool_schemas`). Verified bit-for-bit identical token IDs vs serial on >20 KB prompt with embedded special-token spoofing. Hold for Wave 4 A/B testing on Arm B (high-context TTFT win, monitor CPU thread contention under concurrent loads). |
+- **`0201-upstream-72729-parallelize-deepseek-v41-tokenization.patch` (REJECTED — REMOVED):** Wave 4 live benchmarking under realistic 134K agentic traffic (`500KB–2.8MB` prompts) proved `#72729` degraded `W4A` (`7.5 RPS`) `t_headers` by `2.5×` (`1.25s → 3.07s` p95) and caused a catastrophic **343-second (5.7-minute) Python API frontend livelock** on `DEP4-v2` at `10.0 RPS` (`client_open=458` while GPUs sat idle at `run=0, wait=0`). Without `0201` (`dev-1214-base`), `DEP4-v1` handled `20.0 RPS` cleanly at `t_headers p50=0.25s, p95=1.06s`. Permanently removed from `Dockerfile` and `patches/`.
 
 ---
 
@@ -92,4 +90,4 @@ To verify bundle integrity before copying:
 shasum -a 256 -c SHA256SUMS
 ```
 
-See [`SHA256SUMS`](./SHA256SUMS) for exact SHA-256 digests of all 20 files (16 main `vllm/`, 2 `flashinfer/`, 1 `optional-wave4/`, and `LICENSE`).
+See [`SHA256SUMS`](./SHA256SUMS) for exact SHA-256 digests of all 19 files (16 main `vllm/`, 2 `flashinfer/`, and `LICENSE`).
