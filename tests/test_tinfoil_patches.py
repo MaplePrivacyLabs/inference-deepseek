@@ -31,6 +31,7 @@ ACTIVE_VLLM_PATCHES = (
     "0103-upstream-73288-deepseek-singular-dsml-opener.patch",
     "0104-upstream-73873-deepseek-v41-guard-orphan-dsml.patch",
     "0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch",
+    "0107-upstream-60233-fix-sanitize-message-redos.patch",
 )
 
 ACTIVE_FLASHINFER_PATCHES = (
@@ -95,7 +96,7 @@ class TinfoilPatchApplier(unittest.TestCase):
             actual_hash = hashlib.sha256(target.read_bytes()).hexdigest()
             self.assertEqual(actual_hash, expected_hash, f"Checksum mismatch for {rel}")
             entries += 1
-        self.assertEqual(entries, 19)
+        self.assertEqual(entries, 20)
 
     def test_all_vendored_patches_parse_cleanly(self):
         for rel in ACTIVE_VLLM_PATCHES:

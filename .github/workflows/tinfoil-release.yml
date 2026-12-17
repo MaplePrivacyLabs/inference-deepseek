@@ -1,4 +1,4 @@
-name: Build & Release (Tinfoil 0.15.9+gpu / FORMAT_V3)
+name: Build & Release (Tinfoil 0.15.9+gpu / Gen-2 DEP4)
 
 run-name: Build & release ${{ github.ref_name }}
 
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional GHCR image tag for dev/benchmark builds (defaults to sha-<commit>)"
+        description: "Optional GHCR image tag for dev/qualification builds (defaults to sha-<commit>)"
         required: false
         default: ""
         type: string
@@ -56,9 +56,24 @@ jobs:
             exit 1
           fi
 
-      - name: Run unit tests and validate config invariants
+      - name: Verify patch checksums, Go 1.27.5 sidecar, and Python suites
         run: |
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+          (cd patches && sha256sum -c SHA256SUMS)
+          docker run --rm \
+            -v "$PWD:/workspace:ro" \
+            -w /workspace/sidecar \
+            -e GOTOOLCHAIN=local \
+            golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d \
+            sh -eu -c '
+              go test -mod=readonly -c -o /tmp/sidecar.test .
+              chmod 0755 /tmp/sidecar.test
+              /tmp/sidecar.test -test.count=1
+              go test -mod=readonly -count=1 ./policy/...
+            '
+          python3 -m venv /tmp/test-venv
+          /tmp/test-venv/bin/pip install --quiet msgspec
+          PYTHONDONTWRITEBYTECODE=1 /tmp/test-venv/bin/python -m unittest discover -s tests -v
+          rm -rf /tmp/test-venv
           python3 check_config.py --allow-placeholders --config "$CONFIG_FILE"
 
       - name: Reclaim runner disk for the vLLM image
@@ -103,7 +118,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      # Only attest on public repo; Sigstore OIDC binds sourceRepositoryRef == github.ref.
+      # Sigstore OIDC binds sourceRepositoryRef == github.ref on public repos.
       - name: Attest image build provenance (Sigstore / GitHub)
         if: github.event.repository.private == false
         uses: actions/attest-build-provenance@00014ed6ed5efc5b1ab7f7f34a39eb55d41aa4f8 # v3.1.0
@@ -118,6 +133,7 @@ jobs:
           COMMIT: ${{ github.sha }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
+          REPO_ID: ${{ github.repository_id }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p dist
@@ -126,10 +142,9 @@ jobs:
           OUT_CANON="dist/${BASENAME%.json}.canonical.json"
           cp "$CONFIG_FILE" "$OUT_CFG"
           if [[ "$IS_RELEASE_TAG" == "true" ]]; then
-            # Production tag: requires real Modelwrap MPK and pins exact Sigstore provenance
-            # matching this tag workflow run (sourceRepositoryRef == refs/tags/<version>).
             python3 scripts/pin_release.py \
               --image-digest "$DIGEST" \
+              --provenance-repository-id "$REPO_ID" \
               --provenance-workflow tinfoil-release.yml \
               --provenance-ref "$REF" \
               --provenance-commit "$COMMIT" \
@@ -137,7 +152,6 @@ jobs:
               "$OUT_CFG"
             CANON_SHA="$(python3 check_config.py --require-pinned-image --require-provenance --print-canonical-digest --config "$OUT_CFG")"
           else
-            # Dev / benchmark build (workflow_dispatch): pin GHCR digest, omit provenance, skip GitHub release.
             python3 scripts/pin_release.py \
               --allow-placeholders \
               --image-digest "$DIGEST" \
@@ -158,7 +172,7 @@ jobs:
             RELEASE_NOTES="$(printf '%s\n' \
               "Image: \`ghcr.io/mapleprivacylabs/inference-deepseek@${DIGEST}\`" \
               "Canonical JSON digest (SEV-SNP HOST_DATA): \`${CANON_SHA}\`" \
-              "Provenance: \`${GITHUB_REPOSITORY}\` workflow \`tinfoil-release.yml\` @ \`${REF}\` (\`${COMMIT}\`)")"
+              "Provenance: \`${GITHUB_REPOSITORY}\` (id \`${REPO_ID}\`) workflow \`tinfoil-release.yml\` @ \`${REF}\` (\`${COMMIT}\`)")"
             gh release create "$REF_NAME" \
               "$OUT_CFG" \
               "$OUT_CANON" \
