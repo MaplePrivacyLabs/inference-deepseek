@@ -1,0 +1,3 @@
+--api-server-count 1
+--mm-processor-cache-gb 0
+--renderer-num-workers 1

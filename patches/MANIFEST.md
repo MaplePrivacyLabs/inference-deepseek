@@ -2,18 +2,14 @@
 
 - **Base image / commit:** `vllm/vllm-openai:v0.35.0` (`4cc0dd4cb95e7cbe783e2532778520cfda95b914`), FlashInfer `0.7.6.post1`
 - **Target repo:** `MaplePrivacyLabs/inference-deepseek` (branch `deepseek-v4.1-flash-1214`)
-- **Verification status:** ALL 16 main `vllm/` patches + optional Wave-4 `0201` verified against clean `v0.35.0` (`4cc0dd4cb9`) with:
-  - `git apply --verbose`: **0 errors, 0 offsets, 0 fuzz**
-  - `patch --strip=1 --batch --forward --fuzz=0 --no-backup-if-mismatch`: **0 errors, 0 warnings**, byte-for-byte identical to `git apply`
-  - Maple's `scripts/apply_tinfoil_patches.py --package-root vllm=...`: **exact pass**, byte-for-byte identical to `git apply` (including `0022`'s `--- /dev/null` new file creation!)
+- **Verification status:** ALL 17 main `vllm/` patches (11 Tinfoil + 6 upstream cherry-picks including `0107` / `CVE-2026-154355`) + 2 `flashinfer/` patches verified against clean `v0.35.0` (`4cc0dd4cb9`) with:
+  - Maple's `scripts/apply_tinfoil_patches.py --package-root vllm=...`: **17/17 exact pass, 0 fuzz**, Python 3.13/3.14 `ast.parse` clean on all touched files
   - `flashinfer/0007` & `flashinfer/0016`: strictly parsed by `apply_tinfoil_patches.parse_unified_diff` under `ALLOWED_ROOTS = ("vllm", "flashinfer")`
-  - Python `3.12.16` `ast.parse` + `py_compile`: **37/37** `.py` files passed (main bundle), **39/39** `.py` files passed (main + Wave-4 `0201`)
-  - Maple's `scripts/install_metrics_auth.py`: **6/6** `REQUIRED_SOURCE` needles matched with `count == 1`
-  - Behavioral unit tests (`verify_bundle.py`): **ALL PASSED** (Tests A, B1–B6, C1, C2, D)
+  - Patch `0107` unit + build-time verifier (`tests/test_0107_sanitize_message_redos.py`, `scripts/verify_sanitize_message.py`): **PASSED** (`CVE-2026-154355` / `vllm#60233` ReDoS regex removed, `< 50 ms` on 20 KB synthetic `.` payloads)
 
 ---
 
-## 1. Main Production Bundle (18 patches total: 16 `vllm/` + 2 `flashinfer/`)
+## 1. Main Production Bundle (19 patches total: 17 `vllm/` + 2 `flashinfer/`)
 
 Apply in strict lexicographical order. All `vllm/` patches live at the bundle root; FlashInfer patches live in `flashinfer/` (both apply via Maple's `scripts/apply_tinfoil_patches.py` with `--recompile`!).
 
@@ -33,7 +29,7 @@ Apply in strict lexicographical order. All `vllm/` patches live at the bundle ro
 | 10 | `0048-name-the-kernel-in-the-sparse-mla-decode-launch.patch` | Explicitly name FlashInfer sparse-MLA decode kernel launch | `vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py` | Unchanged from Tinfoil |
 | 11 | `0054-write-the-mla-prefill-output-in-place.patch` | Write MLA prefill output in-place (cuts activation memory & extra copy) | `vllm/model_executor/layers/attention/mla_attention.py` | Unchanged from Tinfoil |
 
-### B. Upstream `vllm-project/vllm` cherry-picks for `vllm/` (5 patches, `vllm/`-only)
+### B. Upstream `vllm-project/vllm` cherry-picks for `vllm/` (6 patches, `vllm/`-only)
 
 | # | Patch | Upstream PR / Commit | Purpose | Files |
 |---|---|---|---|---|
@@ -42,13 +38,14 @@ Apply in strict lexicographical order. All `vllm/` patches live at the bundle ro
 | 14 | `0103-upstream-73288-deepseek-singular-dsml-opener.patch` | `#73288` | Support drifted singular DSML openers (`<｜DSML｜ call>`, `<｜DSML｜ tool_call>`, `<｜DSML｜tool_call>`) via `INVOKE_PREFIX` while keeping standalone prose mentions as content | `vllm/parser/deepseek_{v32,v4,v41}.py` |
 | 15 | `0104-upstream-73873-deepseek-v41-guard-orphan-dsml.patch` | `#73873` | Guard genuine orphan DSML closers/params (using `｜DSML｜` token ID + bulk binary-search char-offset isolation) with `RetryableRequestError`; absorb closers in reasoning; preserve quoted prose | 9 `vllm/parser/` & `vllm/tool_parsers/` files |
 | 16 | `0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch` | `#73387` | Enforce 4 MiB cap (`_MAX_REFERENCED_TOOL_SCHEMA_BYTES`) on repeated `tool_reference` schema expansion (returns `VLLMValidationError` / HTTP 400 instead of OOM/CPU DoS) | `vllm/entrypoints/openai/chat_completion/{batch_serving,protocol}.py`, `vllm/tokenizers/deepseek_v41{,_encoding}.py` |
+| 17 | `0107-upstream-60233-fix-sanitize-message-redos.patch` | `#60233` (`8dff5b38a5`, adapted to `#52120` `v0.35.0` base) | Fix `CVE-2026-154355` (`GHSA-f2g9-pmwr-xwc7`) CWE-1333 ReDoS in `sanitize_message()` by replacing quadratic `(?>/[\w\-]+)+/[\w\-]+\.\w+` with linear `(?:/[\w\-]+)+(\.\w+)?` + lambda check | `vllm/entrypoints/serve/exception_handling/utils.py` |
 
 ### C. Tinfoil FlashInfer `0.7.6.post1` patches (`flashinfer/`, 2 patches)
 
 | # | Patch | Purpose | Files |
 |---|---|---|---|
-| 17 | `flashinfer/0007-flashinfer-globaltimer-include.patch` | Include `<c10/cuda/CUDAStream.h>` in FlashInfer globaltimer kernel so autotuner compiles in vLLM image | `flashinfer/utils.py` |
-| 18 | `flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch` | Hold `torch.cuda.MemPool` for duration of tuning pass so PyTorch doesn't reject profiling graph capture | `flashinfer/autotuner/_graph_timing.py` |
+| 18 | `flashinfer/0007-flashinfer-globaltimer-include.patch` | Include `<c10/cuda/CUDAStream.h>` in FlashInfer globaltimer kernel so autotuner compiles in vLLM image | `flashinfer/utils.py` |
+| 19 | `flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch` | Hold `torch.cuda.MemPool` for duration of tuning pass so PyTorch doesn't reject profiling graph capture | `flashinfer/autotuner/_graph_timing.py` |
 
 ---
 
@@ -90,4 +87,4 @@ To verify bundle integrity before copying:
 shasum -a 256 -c SHA256SUMS
 ```
 
-See [`SHA256SUMS`](./SHA256SUMS) for exact SHA-256 digests of all 19 files (16 main `vllm/`, 2 `flashinfer/`, and `LICENSE`).
+See [`SHA256SUMS`](./SHA256SUMS) for exact SHA-256 digests of all 20 files (17 main `vllm/`, 2 `flashinfer/`, and `LICENSE`).

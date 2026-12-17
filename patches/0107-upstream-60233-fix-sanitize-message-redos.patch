@@ -1,0 +1,17 @@
+diff --git a/vllm/entrypoints/serve/exception_handling/utils.py b/vllm/entrypoints/serve/exception_handling/utils.py
+--- a/vllm/entrypoints/serve/exception_handling/utils.py
++++ b/vllm/entrypoints/serve/exception_handling/utils.py
+@@ -12,5 +12,12 @@ def sanitize_message(message: str) -> str:
+         r"/(?:home|usr|opt|var|tmp|root|lib|mnt|srv)(?:/[\w.\-]+)+", "<path>", message
+     )
+     if "." in message:
+-        message = re.sub(r"(?>/[\w\-]+)+/[\w\-]+\.\w+", "<path>", message)
++        # Backport vllm-project/vllm#60233 (CVE-2026-154355 / GHSA-f2g9-pmwr-xwc7):
++        # Match each run of /segments whole and check for an extension afterwards:
++        # requiring it inside the pattern backtracks quadratically on long runs.
++        message = re.sub(
++            r"(?:/[\w\-]+)+(\.\w+)?",
++            lambda m: "<path>" if m[1] and m[0].count("/") > 1 else m[0],
++            message,
++        )
+     return message.strip()

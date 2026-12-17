@@ -86,15 +86,22 @@ def http_req(
     method: str = "GET",
     token: str | None = None,
     payload: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    include_cache_salt: bool = True,
     timeout: int = 180,
 ) -> tuple[int, str]:
     headers: dict[str, str] = {}
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
     data: bytes | None = None
     if payload is not None:
+        body_obj = dict(payload)
+        if include_cache_salt and path == "/v1/chat/completions" and "cache_salt" not in body_obj:
+            body_obj["cache_salt"] = "stage0-qualify"
         headers["Content-Type"] = "application/json"
-        data = json.dumps(payload).encode("utf-8")
+        data = json.dumps(body_obj).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}{path}", data=data, headers=headers, method=method
     )
@@ -275,17 +282,64 @@ def check_surface_and_auth(
     code, _ = http_req(base_url, "/v1/models", timeout=30)
     assert code == 401, f"/v1/models (no auth) expected 401, got {code}"
 
+    code, _ = http_req(base_url, "/v1/models", token=metrics_key, timeout=30)
+    assert code == 401, f"/v1/models (METRICS_API_KEY) expected 401, got {code}"
+
     code, models_body = http_req(base_url, "/v1/models", token=api_key, timeout=30)
     assert code == 200, f"/v1/models expected 200, got {code}: {models_body[:160]}"
     ids = [m["id"] for m in json.loads(models_body).get("data", [])]
     assert model in ids, f"Expected model {model!r} in /v1/models, got {ids!r}"
 
-    for blocked in ("/tokenize", "/v1/messages"):
+    # Gen-2 dual-key + strict policy checks: unsalted chat must fail closed (401);
+    # /v1/responses, /tokenize, /v1/messages must return 404; DP ranks 0..3 work & 4/-1 fail 400.
+    code, body = http_req(
+        base_url,
+        "/v1/chat/completions",
+        method="POST",
+        token=api_key,
+        payload={"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]},
+        include_cache_salt=False,
+        timeout=30,
+    )
+    assert code == 401, f"unsalted /v1/chat/completions expected 401 fail-closed, got {code}: {body[:120]}"
+
+    for bad_rank in ("-1", "4"):
+        code, body = http_req(
+            base_url,
+            "/v1/chat/completions",
+            method="POST",
+            token=api_key,
+            extra_headers={"X-Data-Parallel-Rank": bad_rank},
+            payload={"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]},
+            timeout=30,
+        )
+        assert code == 400, f"X-Data-Parallel-Rank={bad_rank} expected 400, got {code}: {body[:120]}"
+
+    for rank in ("0", "1", "2", "3"):
+        code, body = http_req(
+            base_url,
+            "/v1/chat/completions",
+            method="POST",
+            token=api_key,
+            extra_headers={"X-Data-Parallel-Rank": rank},
+            payload={
+                "model": model,
+                "reasoning_effort": "none",
+                "max_tokens": 4,
+                "temperature": DEFAULT_TEMPERATURE,
+                "top_p": DEFAULT_TOP_P,
+                "messages": [{"role": "user", "content": "OK"}],
+            },
+            timeout=60,
+        )
+        assert code == 200, f"X-Data-Parallel-Rank={rank} expected 200, got {code}: {body[:160]}"
+
+    for blocked in ("/v1/responses", "/tokenize", "/v1/messages"):
         code, _ = http_req(base_url, blocked, method="POST", token=api_key, payload={}, timeout=30)
-        assert code == 404, f"{blocked} expected 404 at shim, got {code}"
+        assert code == 404, f"{blocked} expected 404 at shim/sidecar, got {code}"
 
     baseline_metrics = parse_prometheus_metrics(metrics_body)
-    print(f"  PASS: auth, /metrics guard, model={model!r}, blocked paths verified.")
+    print(f"  PASS: dual-key auth, unsalted 401, DP ranks 0..3, /metrics guard, model={model!r}, blocked paths verified.")
     return {"status": "pass", "models": ids, "baseline_metrics": baseline_metrics}
 
 
@@ -1040,8 +1094,8 @@ def check_needle_and_dspark_metrics(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default="https://i03.tfinf.maple.ai")
-    parser.add_argument("--model", default="deepseek-v4-1-flash")
+    parser.add_argument("--base-url", "--url", dest="base_url", default="https://i04.tfinf.maple.ai")
+    parser.add_argument("--model", default="deepseek-v4-1-flash-1214")
     parser.add_argument("--skip-needle", action="store_true")
     parser.add_argument("--skip-long-tool", action="store_true")
     parser.add_argument(
