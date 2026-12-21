@@ -42,7 +42,7 @@ jobs:
       - name: Test Python DEP4 single_use, patch 0107, and config invariants
         run: |
           python3 -m venv /tmp/test-venv
-          /tmp/test-venv/bin/pip install --quiet msgspec
+          /tmp/test-venv/bin/pip install --quiet msgspec regex
           PYTHONDONTWRITEBYTECODE=1 /tmp/test-venv/bin/python -m unittest discover -s tests -v
           rm -rf /tmp/test-venv
           python3 check_config.py --require-pinned-image --config tinfoil-config.json

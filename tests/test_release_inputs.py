@@ -125,12 +125,16 @@ class ReleaseInputsTests(unittest.TestCase):
             self.assertEqual(doc["containers"][0]["command"][0], f"/tinfoil/mpk/mpk-{SAMPLE_HASH}")
             self.assertEqual(canon_out.read_bytes(), check_config.canonicalize(doc))
 
-    def test_dockerfile_pins_go_1275_v035_all_19_patches_and_gen2_entrypoint(self):
+    def test_dockerfile_pins_go_1275_v035_all_23_patches_and_gen2_entrypoint(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn(f"ARG GO_BUILDER_IMAGE={check_config.GO_BUILDER_IMAGE}", dockerfile)
         self.assertIn(f"ARG VLLM_BASE_IMAGE={check_config.UPSTREAM_VLLM_IMAGE}", dockerfile)
         self.assertIn(f"ARG VLLM_BASE_COMMIT={check_config.UPSTREAM_VLLM_COMMIT}", dockerfile)
+        self.assertIn("0063-keep-the-type-of-a-tool-argument-its-schema-admits.patch", dockerfile)
+        self.assertIn("0067-follow-a-reference-to-the-schema-of-a-nested-tool-argument.patch", dockerfile)
         self.assertIn("0107-upstream-60233-fix-sanitize-message-redos.patch", dockerfile)
+        self.assertIn("0108-upstream-69078-validate-image-file-sizes-before-loading.patch", dockerfile)
+        self.assertIn("0109-upstream-69846-harden-decoded-image-size-checks.patch", dockerfile)
         self.assertIn("verify_sanitize_message.py", dockerfile)
         self.assertIn('ENTRYPOINT ["python3", "-I", "/opt/tinfoil/launch.py"]', dockerfile)
         self.assertIn("ModelRegistry.fill_model_info_cache()", dockerfile)

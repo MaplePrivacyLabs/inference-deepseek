@@ -1,3 +1,4 @@
+a2513b503825100e03720ceb983365c431fa39d14acdddec7e802f26645324d0  LICENSE
 13c7c5126d6b8726b44a004e8e25b9e5b6804e436b135d50f458b68dbd4bb09e  0008-fail-one-request-on-unusable-multimodal-input.patch
 537d8be45c0ec96d9cb7db33df883b989ffa37ae7fe497ba371d819447f7c3e4  0011-clear-every-newly-allocated-cache-block.patch
 7c604da5b9689c136f8dafdb43230b6e8d11f86d6af05eca6c21ac407dfa5784  0012-encode-each-requests-media-in-a-batch-of-its-own.patch
@@ -9,12 +10,15 @@ ace200567635344ac551e349828d42c6c0175abedea703e6c954930ce378f6ff  0015-bound-the
 ae69bcd3936ed272eec98563bdf0bddd1609a80f97262ed4d58c99f07f81dfb6  0022-replay-recorded-attention-metadata-builds-on-deepseek-v41-decode.patch
 aea7a6988c12237b552fc818d389cedbb2b92c5aacd3511956e812d45b8cfb67  0048-name-the-kernel-in-the-sparse-mla-decode-launch.patch
 a4971336c63899958d7aa29e6e2723fa3563be3f30acffad1273d7e38ed5bf45  0054-write-the-mla-prefill-output-in-place.patch
+7b02f3e6f6f470647bbd7be56ca3a85a5d6e296821c256e8864a4045a4e2a2e9  0063-keep-the-type-of-a-tool-argument-its-schema-admits.patch
+6508edfbe0d8fa4c1517bfc331c209537376710cccf54cd52031307444d0159c  0067-follow-a-reference-to-the-schema-of-a-nested-tool-argument.patch
 8b358f9f212f63053e0321e6914562bf2c103bc0d2a2b53d0f55b7614f7a7fe8  0101-upstream-69945-fix-cuda-fallback-under-cc.patch
 ed4a2077a0d03e855c6a2059a4ca01c1cac006b7482e807f7a68c2963f2f5e83  0102-upstream-73524-deepseek-dont-stream-unwrapped-wrapper-key.patch
 1722994ee12a2947357b6747f2d0a838373cb012af1e925917ed6487bb77c9a4  0103-upstream-73288-deepseek-singular-dsml-opener.patch
 c3a21eeda3c94c5d81ff7a5e969379b6848f4668ddee78f67d9cdeec09a05818  0104-upstream-73873-deepseek-v41-guard-orphan-dsml.patch
 ac9c432f4974f9c320918fba6a5aac7c10ec58ee7411f84102a05e6586afefa7  0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch
 beae5daac8a46852ab2a806b8bbb222dada9b0ef9b197838686b062817473634  0107-upstream-60233-fix-sanitize-message-redos.patch
+cf91b0df2413767c7bc352beadc9170cd85c510a0dcce3aad7e8b06c9825cdf7  0108-upstream-69078-validate-image-file-sizes-before-loading.patch
+b0ebf635bd2d3159d4f8df6d29185459e82ceb187b037103c33627472778cfa9  0109-upstream-69846-harden-decoded-image-size-checks.patch
 78338471ee72604f49553cd6c94681797d980971e6bbae861093005c9201aca0  flashinfer/0007-flashinfer-globaltimer-include.patch
 8607b91383ce68867113228a58cdfc9082fb895cc38e78a64da509748570d521  flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch
-a2513b503825100e03720ceb983365c431fa39d14acdddec7e802f26645324d0  LICENSE

@@ -71,7 +71,7 @@ jobs:
               go test -mod=readonly -count=1 ./policy/...
             '
           python3 -m venv /tmp/test-venv
-          /tmp/test-venv/bin/pip install --quiet msgspec
+          /tmp/test-venv/bin/pip install --quiet msgspec regex
           PYTHONDONTWRITEBYTECODE=1 /tmp/test-venv/bin/python -m unittest discover -s tests -v
           rm -rf /tmp/test-venv
           python3 check_config.py --allow-placeholders --config "$CONFIG_FILE"

@@ -26,12 +26,16 @@ ACTIVE_VLLM_PATCHES = (
     "0022-replay-recorded-attention-metadata-builds-on-deepseek-v41-decode.patch",
     "0048-name-the-kernel-in-the-sparse-mla-decode-launch.patch",
     "0054-write-the-mla-prefill-output-in-place.patch",
+    "0063-keep-the-type-of-a-tool-argument-its-schema-admits.patch",
+    "0067-follow-a-reference-to-the-schema-of-a-nested-tool-argument.patch",
     "0101-upstream-69945-fix-cuda-fallback-under-cc.patch",
     "0102-upstream-73524-deepseek-dont-stream-unwrapped-wrapper-key.patch",
     "0103-upstream-73288-deepseek-singular-dsml-opener.patch",
     "0104-upstream-73873-deepseek-v41-guard-orphan-dsml.patch",
     "0105-upstream-73387-bound-deepseek-v41-tool-schema-expansion.patch",
     "0107-upstream-60233-fix-sanitize-message-redos.patch",
+    "0108-upstream-69078-validate-image-file-sizes-before-loading.patch",
+    "0109-upstream-69846-harden-decoded-image-size-checks.patch",
 )
 
 ACTIVE_FLASHINFER_PATCHES = (
@@ -96,7 +100,7 @@ class TinfoilPatchApplier(unittest.TestCase):
             actual_hash = hashlib.sha256(target.read_bytes()).hexdigest()
             self.assertEqual(actual_hash, expected_hash, f"Checksum mismatch for {rel}")
             entries += 1
-        self.assertEqual(entries, 20)
+        self.assertEqual(entries, 24)
 
     def test_all_vendored_patches_parse_cleanly(self):
         for rel in ACTIVE_VLLM_PATCHES:
