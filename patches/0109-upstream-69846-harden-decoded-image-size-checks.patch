@@ -1,0 +1,184 @@
+diff --git a/vllm/multimodal/image.py b/vllm/multimodal/image.py
+index 34f4d6514ca2..834690a90479 100644
+--- a/vllm/multimodal/image.py
++++ b/vllm/multimodal/image.py
+@@ -25,14 +25,15 @@
+ # Audited against Pillow's registered open plugins (python -m PIL / Image.OPEN):
+ # Allowed: native still-image / raster readers that decode in-process.
+ # Denied:
++#   AVIF — native decode can allocate a raster before scaling to the canvas
++#   BLP — the container dimensions do not bound the embedded raster decode
+ #   EPS — may invoke Ghostscript on untrusted PostScript
+ #   ICNS — the decoder does not expose reliable dimensions before loading
++#   ICO — opening the container decodes the embedded raster
+ #   WMF — Windows GDI / stub-handler path
+ #   BUFR / GRIB / HDF5 — stub drivers requiring external handlers
+ #   MPEG — identify-only; not a decodable still image
+ ALLOWED_IMAGE_FORMATS: tuple[str, ...] = (
+-    "AVIF",
+-    "BLP",
+     "BMP",
+     "CUR",
+     "DCX",
+@@ -43,7 +44,6 @@
+     "FTEX",
+     "GBR",
+     "GIF",
+-    "ICO",
+     "IM",
+     "IMT",
+     "IPTC",
+@@ -132,7 +132,7 @@ def convert_image_mode(
+ # The images torchcodec decodes to the same pixels as Pillow. It differs on
+ # alpha (dropped rather than composited onto the background color), CMYK,
+ # 16-bit samples and animated images, so those are left to Pillow.
+-_TORCHCODEC_FORMATS = frozenset({"JPEG", "PNG", "WEBP", "AVIF"})
++_TORCHCODEC_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
+ _TORCHCODEC_MODES = frozenset({"RGB", "L"})
+ 
+ 
+diff --git a/vllm/multimodal/media/image.py b/vllm/multimodal/media/image.py
+index c622449ba952..77c8f1471e66 100644
+--- a/vllm/multimodal/media/image.py
++++ b/vllm/multimodal/media/image.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import struct
+ from io import BytesIO
+ from pathlib import Path
+ from typing import Any
+@@ -8,7 +9,7 @@
+ import numpy as np
+ import pybase64
+ import torch
+-from PIL import Image
++from PIL import Image, TiffImagePlugin, WebPImagePlugin
+ 
+ import vllm.envs as envs
+ from vllm.logger import init_logger
+@@ -38,6 +39,66 @@
+ IMAGE_BACKENDS = ("pil", "torchcodec")
+ 
+ 
++def _webp_canvas_size(data: bytes) -> tuple[int, int] | None:
++    header = data[:30]
++    if WebPImagePlugin._accept(header) is not True:
++        return None
++    size = WebPImagePlugin._get_size(header)
++    if size is None or min(size) <= 0:
++        raise Image.UnidentifiedImageError("Invalid WebP canvas size")
++    return size
++
++
++def _tiff_directory_tags(
++    data: bytes, directory: TiffImagePlugin.ImageFileDirectory_v2
++) -> set[int]:
++    endian = "<" if data[:2] == b"II" else ">"
++    bigtiff = data[2:4] in (b"+\0", b"\0+")
++    offset = directory.offset
++    count_struct = struct.Struct(endian + ("Q" if bigtiff else "H"))
++    entry_struct = struct.Struct(endian + ("H18x" if bigtiff else "H10x"))
++    if offset is None or offset + count_struct.size > len(data):
++        raise Image.UnidentifiedImageError("Invalid TIFF directory offset")
++    (count,) = count_struct.unpack_from(data, offset)
++    start = offset + count_struct.size
++    end = start + count * entry_struct.size
++    if end > len(data):
++        raise Image.UnidentifiedImageError("Incomplete TIFF directory")
++
++    # Pillow and libtiff must account for the same directory entries.
++    tags = {tag for (tag,) in entry_struct.iter_unpack(memoryview(data)[start:end])}
++    if len(tags) != count:
++        raise Image.UnidentifiedImageError("Duplicate TIFF directory tags")
++    return tags
++
++
++def _decode_size(image: Image.Image, data: bytes) -> tuple[int, int]:
++    size = image.size
++    if isinstance(image, TiffImagePlugin.TiffImageFile):
++        tags = image.tag_v2
++        directory_tags = _tiff_directory_tags(data, tags)
++        if not directory_tags.isdisjoint(
++            (
++                TiffImagePlugin.TILEWIDTH,
++                TiffImagePlugin.TILELENGTH,
++                TiffImagePlugin.TILEOFFSETS,
++            )
++        ):
++            width = tags.get(TiffImagePlugin.TILEWIDTH)
++            height = tags.get(TiffImagePlugin.TILELENGTH)
++            if not (
++                isinstance(width, int)
++                and isinstance(height, int)
++                and width > 0
++                and height > 0
++            ):
++                raise Image.UnidentifiedImageError("Invalid TIFF tile size")
++            # The native decoder reads a whole tile, including any edge padding.
++            if width * height > size[0] * size[1]:
++                return width, height
++    return size
++
++
+ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
+     """Configuration values can be user-provided either by --media-io-kwargs or
+     by the runtime API field "media_io_kwargs". Ensure proper validation and
+@@ -120,22 +181,31 @@ def _io_config(self, mode_converted: bool) -> dict[str, Any] | None:
+             "rgba_background_color": self.rgba_background_color,
+         }
+ 
++    def _charge_decode_size(self, width: int, height: int) -> None:
++        pixels = width * height
++        max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
++        if max_pixels > 0 and pixels > max_pixels:
++            raise ValueError(
++                f"Image dimensions {width}x{height} ({pixels} pixels) exceed "
++                f"the maximum of {max_pixels} pixels. Set "
++                "VLLM_MAX_IMAGE_PIXELS to increase this limit."
++            )
++        if self.decoded_budget is not None:
++            self.decoded_budget.charge(pixels * 4)
++
+     def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image | torch.Tensor]:
+         self._validate_encoded_size(len(data))
+         try:
+-            # Opening only parses the header, so the limits below are checked
+-            # before any pixel data is decoded.
++            # Pillow allocates the WebP canvas during open.
++            webp_size = _webp_canvas_size(data)
++            if webp_size is not None:
++                self._charge_decode_size(*webp_size)
++
+             image = open_image(BytesIO(data))
+-            w, h = image.size
+-            max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
+-            if max_pixels > 0 and w * h > max_pixels:
+-                raise ValueError(
+-                    f"Image dimensions {w}x{h} ({w * h} pixels) exceed "
+-                    f"the maximum of {max_pixels} pixels. Set "
+-                    f"VLLM_MAX_IMAGE_PIXELS to increase this limit."
+-                )
+-            if self.decoded_budget is not None:
+-                self.decoded_budget.charge(w * h * 4)
++            if webp_size is None:
++                self._charge_decode_size(*_decode_size(image, data))
++            elif image.size != webp_size:
++                raise Image.UnidentifiedImageError("Inconsistent WebP canvas size")
+             if (
+                 self.image_backend == "torchcodec"
+                 and self.image_mode == "RGB"
+@@ -147,10 +217,8 @@ def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image | torch.Tensor]:
+             image = normalize_image(image)
+             image.load()
+             converted = self._convert_image_mode(image)
+-        # Pillow raises SyntaxError (not OSError) for broken PNG chunks and
+-        # RuntimeError for undecodable data, e.g. from the AVIF decoder.
+-        # RuntimeError also covers NotImplementedError (e.g. BLPFormatError)
+-        # and RecursionError, which here are caused by the input image too.
++        # Pillow can raise SyntaxError for corrupt chunks and RuntimeError
++        # for decoder failures.
+         except (
+             OSError,
+             Image.UnidentifiedImageError,

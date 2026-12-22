@@ -19,11 +19,19 @@
       "read_only": true,
       "gpus": "all",
       "restart": "always",
+      "cap_add": [
+        "SETUID",
+        "SETGID",
+        "KILL"
+      ],
       "secrets": [
         "VLLM_API_KEY",
         "METRICS_API_KEY"
       ],
       "env": [
+        {
+          "HOME": "/home/model"
+        },
         {
           "VLLM_CONFIDENTIAL_COMPUTE": "1"
         },
@@ -85,32 +93,61 @@
           "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES": "209715200"
         },
         {
-          "VLLM_CACHE_ROOT": "/root/.cache/vllm"
-        },
-        {
-          "TRITON_CACHE_DIR": "/root/.cache/triton"
-        },
-        {
-          "TORCHINDUCTOR_CACHE_DIR": "/root/.cache/inductor"
-        },
-        {
-          "TORCH_EXTENSIONS_DIR": "/root/.cache/torch-extensions"
-        },
-        {
-          "FLASHINFER_WORKSPACE_BASE": "/root/.cache/flashinfer"
-        },
-        {
-          "NUMBA_CACHE_DIR": "/root/.cache/numba"
-        },
-        {
-          "DG_JIT_CACHE_DIR": "/root/.cache/deep_gemm"
-        },
-        {
           "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": "1"
+        },
+        {
+          "VLLM_STRUCTURED_OUTPUT_STEP_SECONDS": "0.5"
+        },
+        {
+          "VLLM_STRUCTURED_OUTPUT_MEAN_SECONDS": "0.05"
+        },
+        {
+          "VLLM_MAX_N_SEQUENCES": "8"
+        },
+        {
+          "SIDECAR_AUTH_MODE": "dual-key"
+        },
+        {
+          "SIDECAR_REQUEST_POLICY": "strict"
+        },
+        {
+          "SIDECAR_REQUEST_ROUTES": "chat-completions"
+        },
+        {
+          "SIDECAR_WORKER_IDS": "unique"
+        },
+        {
+          "SINGLE_USE_SECCOMP_REFUSE_UNLISTED": "1"
+        },
+        {
+          "SIDECAR_START_LIMIT_MINUTES": "60"
+        },
+        {
+          "SIDECAR_END_PAUSE_SECONDS": "60"
+        },
+        {
+          "VLLM_CACHE_ROOT": "/home/model/.cache/vllm"
+        },
+        {
+          "TRITON_CACHE_DIR": "/home/model/.cache/triton"
+        },
+        {
+          "TORCHINDUCTOR_CACHE_DIR": "/home/model/.cache/inductor"
+        },
+        {
+          "TORCH_EXTENSIONS_DIR": "/home/model/.cache/torch-extensions"
+        },
+        {
+          "FLASHINFER_WORKSPACE_BASE": "/home/model/.cache/flashinfer"
+        },
+        {
+          "NUMBA_CACHE_DIR": "/home/model/.cache/numba"
+        },
+        {
+          "DG_JIT_CACHE_DIR": "/home/model/.cache/deep_gemm"
         }
       ],
       "command": [
-        "--model",
         "/tinfoil/mpk/mpk-a32857a913f560888491572272187314f064d6df64281b217d9c49b3b1687e55",
         "--served-model-name",
         "deepseek-v4-1-flash-1214",
@@ -136,7 +173,7 @@
         "--reasoning-effort-map",
         "{\"minimal\":\"low\",\"medium\":\"high\"}",
         "--override-generation-config",
-        "{\"temperature\":1.0,\"top_p\":1.0}",
+        "{\"temperature\":1.0,\"top_p\":1.0,\"max_new_tokens\":131072}",
         "--enable-force-include-usage",
         "--enable-prompt-tokens-details",
         "--enable-prefix-caching",
@@ -144,8 +181,6 @@
         "priority",
         "--allowed-media-domains",
         "disabled.invalid",
-        "--middleware",
-        "maple_metrics_auth.MetricsAuthMiddleware",
         "--disable-custom-all-reduce",
         "--no-enable-flashinfer-autotune",
         "--max-model-len",
@@ -180,7 +215,7 @@
         "8001"
       ],
       "tmpfs": {
-        "/root": "size=40g,mode=0700,exec",
+        "/home/model": "size=40g,mode=0700,exec,uid=65534,gid=65534",
         "/tmp": "size=16g,mode=1777,exec"
       },
       "healthcheck": {
@@ -203,7 +238,6 @@
     "paths": [
       "/v1/chat/completions",
       "/v1/models",
-      "/v1/responses",
       "/health",
       "/metrics"
     ]

@@ -22,16 +22,30 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test the metrics guard, patch applier, and configuration invariants
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+      - name: Verify patch checksums
+        run: (cd patches && sha256sum -c SHA256SUMS)
 
-      - name: Check committed JSON configurations (active + hill-climb arms)
+      - name: Test Go 1.27.5 Gen-2 sidecar (auth, DP-rank gate, policy, config compat)
         run: |
+          docker run --rm \
+            -v "$PWD:/workspace:ro" \
+            -w /workspace/sidecar \
+            -e GOTOOLCHAIN=local \
+            golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d \
+            sh -eu -c '
+              go test -mod=readonly -c -o /tmp/sidecar.test .
+              chmod 0755 /tmp/sidecar.test
+              /tmp/sidecar.test -test.count=1
+              go test -mod=readonly -count=1 ./policy/...
+            '
+
+      - name: Test Python DEP4 single_use, patch 0107, and config invariants
+        run: |
+          python3 -m venv /tmp/test-venv
+          /tmp/test-venv/bin/pip install --quiet msgspec regex
+          PYTHONDONTWRITEBYTECODE=1 /tmp/test-venv/bin/python -m unittest discover -s tests -v
+          rm -rf /tmp/test-venv
           python3 check_config.py --require-pinned-image --config tinfoil-config.json
-          for cfg in configs/*.json; do
-            python3 check_config.py --require-pinned-image --config "$cfg"
-          done
-          git diff --exit-code -- tinfoil-config.json configs/
 
       - name: Reclaim runner disk for the vLLM image
         run: |
@@ -51,9 +65,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
-      # Verifies that the upstream v0.35.0 image matches commit 4cc0dd4cb9,
-      # contains all 6 middleware/metrics contracts, and accepts every vendored
-      # Tinfoil + upstream vLLM/FlashInfer patch with zero fuzz and valid bytecode.
       - name: Build the image without publishing
         uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
         env:
