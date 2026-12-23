@@ -331,26 +331,35 @@ def _run_worker_main() -> None:
 
     # 3. Peer allocation probe: auto (symm_mem -> ipc fallback) AND explicit cuda_ipc
     def _test_alloc():
-        out = {}
-        os.environ["VLLM_DSV41_P2P_BACKEND"] = ""
-        a_auto = p2p_peer.allocate_peer_buffer(
-            (1024,), torch.bfloat16, device, tp.device_group, cpu_group=tp.cpu_group
-        )
-        out["auto"] = {
-            "backend": a_auto.backend,
-            "multicast_ptr": hex(a_auto.multicast_ptr),
-            "peer_ptrs": [hex(p) for p in a_auto.peer_ptrs],
-        }
-        os.environ["VLLM_DSV41_P2P_BACKEND"] = "cuda_ipc"
-        a_ipc = p2p_peer.allocate_peer_buffer(
-            (1024,), torch.bfloat16, device, tp.device_group, cpu_group=tp.cpu_group
-        )
-        out["cuda_ipc"] = {
-            "backend": a_ipc.backend,
-            "multicast_ptr": hex(a_ipc.multicast_ptr),
-            "peer_ptrs": [hex(p) for p in a_ipc.peer_ptrs],
-        }
-        os.environ["VLLM_DSV41_P2P_BACKEND"] = ""
+        out: dict[str, Any] = {}
+        try:
+            os.environ["VLLM_DSV41_P2P_BACKEND"] = ""
+            a_auto = p2p_peer.allocate_peer_buffer(
+                (1024,), torch.bfloat16, device, tp.device_group, cpu_group=tp.cpu_group
+            )
+            out["auto"] = {
+                "ok": True,
+                "backend": a_auto.backend,
+                "multicast_ptr": hex(a_auto.multicast_ptr),
+                "peer_ptrs": [hex(p) for p in a_auto.peer_ptrs],
+            }
+        except Exception as exc:
+            out["auto"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        try:
+            os.environ["VLLM_DSV41_P2P_BACKEND"] = "cuda_ipc"
+            a_ipc = p2p_peer.allocate_peer_buffer(
+                (1024,), torch.bfloat16, device, tp.device_group, cpu_group=tp.cpu_group
+            )
+            out["cuda_ipc"] = {
+                "ok": True,
+                "backend": a_ipc.backend,
+                "multicast_ptr": hex(a_ipc.multicast_ptr),
+                "peer_ptrs": [hex(p) for p in a_ipc.peer_ptrs],
+            }
+        except Exception as exc:
+            out["cuda_ipc"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            os.environ["VLLM_DSV41_P2P_BACKEND"] = ""
         return out
 
     _run_step("peer_allocation", _test_alloc)
@@ -558,6 +567,71 @@ def _run_worker_main() -> None:
         }
 
     _run_step("publishing_gemm_init", _test_publishing_gemm)
+
+    # 9. Validate our exact Wave 2 CLI flags & sparse_topk_small JIT build!
+    def _test_wave2_preflight():
+        res: dict[str, Any] = {}
+        if rank == 0:
+            try:
+                sys.path.insert(0, "/opt/tinfoil")
+                from single_use import supervisor
+
+                sample_args = [
+                    "/tinfoil/mpk/mpk-dummy",
+                    "--served-model-name", "deepseek-v4-1-flash-1214",
+                    "--tokenizer-mode", "deepseek_v41",
+                    "--tensor-parallel-size", "4",
+                    "--safetensors-load-strategy", "prefetch",
+                    "--attention-backend", "FLASHINFER_MLA_SPARSE_DSV41",
+                    "--kv-cache-dtype", "fp8",
+                    "--mm-encoder-tp-mode", "data",
+                    "--engram-config", '{"cpu_offload":false}',
+                    "--tool-call-parser", "deepseek_v41",
+                    "--enable-auto-tool-choice",
+                    "--reasoning-parser", "deepseek_v41",
+                    "--reasoning-effort-map", '{"minimal":"low","medium":"high"}',
+                    "--override-generation-config", '{"temperature":1.0,"top_p":1.0,"max_new_tokens":131072}',
+                    "--enable-force-include-usage",
+                    "--enable-prompt-tokens-details",
+                    "--enable-prefix-caching",
+                    "--scheduling-policy", "priority",
+                    "--allowed-media-domains", "disabled.invalid",
+                    "--disable-custom-all-reduce",
+                    "--max-model-len", "1048576",
+                    "--max-num-seqs", "64",
+                    "--max-num-batched-tokens", "8192",
+                    "--prefill-schedule-interval", "4",
+                    "--gpu-memory-utilization", "0.92",
+                    "--compilation-config", '{"mode":0,"cudagraph_mode":"FULL_AND_PIECEWISE","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,32,64],"prefill_cudagraph_capture_token_sizes":[512,1024,2048,4096,8192],"pass_config":{"fuse_allreduce_rms":false}}',
+                    "--speculative-config", '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}',
+                    "--attention-config", '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}',
+                    "--kernel-config", '{"enable_flashinfer_autotune":true,"enable_jit_warmup":true,"sparse_indexer_topk_backend":"deep_select"}',
+                    "--async-scheduling",
+                    "--async-scheduling-depth", "4",
+                    "--additional-config", '{"decode_backend":"latency_specialized","dspark_fused_markov":true}',
+                    "--long-prefill-token-threshold", "4096",
+                    "--port", "8001",
+                ]
+                parsed = supervisor.parse_serve_arguments(sample_args)
+                res["cli_parse"] = {
+                    "ok": True,
+                    "tp": parsed.tensor_parallel_size,
+                    "dp": getattr(parsed, "data_parallel_size", 1),
+                    "attn_backend": str(getattr(parsed, "attention_backend", None)),
+                    "additional_config": getattr(parsed, "additional_config", None),
+                }
+            except BaseException as exc:
+                res["cli_parse"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            try:
+                from vllm.models.deepseek_v41.nvidia.specialized_decode.attention import sparse_topk_small
+
+                op = sparse_topk_small.build(local_rank)
+                res["sparse_topk_small_jit"] = {"ok": op is not None}
+            except BaseException as exc:
+                res["sparse_topk_small_jit"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"}
+        return res
+
+    _run_step("wave2_preflight", _test_wave2_preflight)
 
     dist.barrier(group=tp.cpu_group)
     if rank == 0:

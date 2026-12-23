@@ -758,10 +758,10 @@ index ce43312..2825194 100644
              )
 diff --git a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py
 new file mode 100644
-index 0000000..be04942
+index 0000000..9034664
 --- /dev/null
 +++ b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,365 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Peer-accessible GPU buffer allocation for Lamport collectives under
@@ -786,6 +786,12 @@ index 0000000..be04942
 +_CUDA_IPC_HANDLE_SIZE = 64
 +_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
 +_CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
++
++
++class _CudaIpcMemHandle(ctypes.Structure):
++    """Exact 64-byte C ABI struct `cudaIpcMemHandle_t` (passed by value)."""
++
++    _fields_ = [("reserved", ctypes.c_char * _CUDA_IPC_HANDLE_SIZE)]
 +
 +_DTYPE_TYPESTR: dict[torch.dtype, str] = {
 +    torch.uint8: "|u1",
@@ -827,13 +833,13 @@ index 0000000..be04942
 +                lib.cudaFree.argtypes = [ctypes.c_void_p]
 +                lib.cudaFree.restype = ctypes.c_int
 +                lib.cudaIpcGetMemHandle.argtypes = [
-+                    ctypes.c_void_p,
++                    ctypes.POINTER(_CudaIpcMemHandle),
 +                    ctypes.c_void_p,
 +                ]
 +                lib.cudaIpcGetMemHandle.restype = ctypes.c_int
 +                lib.cudaIpcOpenMemHandle.argtypes = [
 +                    ctypes.POINTER(ctypes.c_void_p),
-+                    ctypes.c_char * _CUDA_IPC_HANDLE_SIZE,
++                    _CudaIpcMemHandle,
 +                    ctypes.c_uint,
 +                ]
 +                lib.cudaIpcOpenMemHandle.restype = ctypes.c_int
@@ -988,7 +994,7 @@ index 0000000..be04942
 +        raise RuntimeError(f"cudaMalloc({alloc_bytes}) failed: {rc}")
 +    local_ptr = int(local_ptr_c.value)
 +
-+    ipc_handle = (ctypes.c_char * _CUDA_IPC_HANDLE_SIZE)()
++    ipc_handle = _CudaIpcMemHandle()
 +    rc = rt.cudaIpcGetMemHandle(ctypes.byref(ipc_handle), local_ptr_c)
 +    if rc != 0:
 +        rt.cudaFree(local_ptr_c)
@@ -996,7 +1002,7 @@ index 0000000..be04942
 +
 +    gather_group = cpu_group if cpu_group is not None else group
 +    all_handles: list[bytes] = [b"" for _ in range(tp)]
-+    dist.all_gather_object(all_handles, bytes(ipc_handle), group=gather_group)
++    dist.all_gather_object(all_handles, bytes(ipc_handle.reserved), group=gather_group)
 +
 +    peer_ptrs: list[int] = []
 +    remote_ptrs: list[int] = []
@@ -1004,13 +1010,12 @@ index 0000000..be04942
 +        if peer == rank:
 +            peer_ptrs.append(local_ptr)
 +            continue
-+        h_arr = (ctypes.c_char * _CUDA_IPC_HANDLE_SIZE).from_buffer_copy(
-+            all_handles[peer]
-+        )
++        h_struct = _CudaIpcMemHandle()
++        ctypes.memmove(h_struct.reserved, all_handles[peer], _CUDA_IPC_HANDLE_SIZE)
 +        remote_ptr_c = ctypes.c_void_p(0)
 +        rc = rt.cudaIpcOpenMemHandle(
 +            ctypes.byref(remote_ptr_c),
-+            h_arr,
++            h_struct,
 +            _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
 +        )
 +        if rc != 0 or not remote_ptr_c.value:

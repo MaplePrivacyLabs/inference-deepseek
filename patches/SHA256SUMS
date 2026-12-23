@@ -22,6 +22,6 @@ cf91b0df2413767c7bc352beadc9170cd85c510a0dcce3aad7e8b06c9825cdf7  0108-upstream-
 b0ebf635bd2d3159d4f8df6d29185459e82ceb187b037103c33627472778cfa9  0109-upstream-69846-harden-decoded-image-size-checks.patch
 78338471ee72604f49553cd6c94681797d980971e6bbae861093005c9201aca0  flashinfer/0007-flashinfer-globaltimer-include.patch
 8607b91383ce68867113228a58cdfc9082fb895cc38e78a64da509748570d521  flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch
-89838714eed896293096b8469a6d711c4caa25e973c27daa5e7083e8c8ba46bc  0200-cc-unicast-p2p-specialized-decode.patch
+3b9f6c77776fd2f973c534cc2f1ead42a7ccd36237dc358ed4298223baa5dd35  0200-cc-unicast-p2p-specialized-decode.patch
 750fd229c0ca066539c432a159ea851d38adf254f75cac711dd45df5c0bf31b0  0210-upstream-64364-tp4-c1-specialized-decode.patch
 b88aff88c5d211493eadbe19d15b00fe06402f28d68a8594af5811fd81a51a97  0211-upstream-64701-mrv2-output-copy-gather-trim.patch
