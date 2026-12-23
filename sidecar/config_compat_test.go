@@ -48,7 +48,7 @@ func TestStagedTinfoilConfigPassesGen2SidecarLaunchAndPolicy(t *testing.T) {
 	if err := policy.CheckLaunch(child, envSlice); err != nil {
 		t.Fatalf("staged tinfoil-config.json refused by policy.CheckLaunch: %v", err)
 	}
-	wantDP := 4
+	var wantDP int64 = 4
 	for i := 0; i+1 < len(child); i++ {
 		if child[i] == "--tensor-parallel-size" && child[i+1] == "4" {
 			wantDP = 1
