@@ -329,37 +329,33 @@ def _run_worker_main() -> None:
                 report["tests"][name] = {"ok": True, "rank0": all_res[0]}
             _write_json_atomic(REPORT_PATH, report)
 
-    # 3. Peer allocation probe: auto (symm_mem -> ipc fallback) AND explicit cuda_ipc
+    # 3. Peer allocation probe: test every backend individually + auto fallback!
     def _test_alloc():
         out: dict[str, Any] = {}
-        try:
-            os.environ["VLLM_DSV41_P2P_BACKEND"] = ""
-            a_auto = p2p_peer.allocate_peer_buffer(
-                (1024,), torch.bfloat16, device, tp.device_group, cpu_group=tp.cpu_group
-            )
-            out["auto"] = {
-                "ok": True,
-                "backend": a_auto.backend,
-                "multicast_ptr": hex(a_auto.multicast_ptr),
-                "peer_ptrs": [hex(p) for p in a_auto.peer_ptrs],
-            }
-        except Exception as exc:
-            out["auto"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        try:
-            os.environ["VLLM_DSV41_P2P_BACKEND"] = "cuda_ipc"
-            a_ipc = p2p_peer.allocate_peer_buffer(
-                (1024,), torch.bfloat16, device, tp.device_group, cpu_group=tp.cpu_group
-            )
-            out["cuda_ipc"] = {
-                "ok": True,
-                "backend": a_ipc.backend,
-                "multicast_ptr": hex(a_ipc.multicast_ptr),
-                "peer_ptrs": [hex(p) for p in a_ipc.peer_ptrs],
-            }
-        except Exception as exc:
-            out["cuda_ipc"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        finally:
-            os.environ["VLLM_DSV41_P2P_BACKEND"] = ""
+        for mode in ("symm_mem", "cuda_ipc", "cuda_vmm_fabric", "cuda_vmm_fd", "auto"):
+            dist.barrier(group=tp.cpu_group)
+            try:
+                if mode == "auto":
+                    os.environ.pop("VLLM_DSV41_P2P_BACKEND", None)
+                else:
+                    os.environ["VLLM_DSV41_P2P_BACKEND"] = mode
+                alloc = p2p_peer.allocate_peer_buffer(
+                    (1024,), torch.bfloat16, device, tp.device_group, cpu_group=tp.cpu_group
+                )
+                out[mode] = {
+                    "ok": True,
+                    "backend": alloc.backend,
+                    "multicast_ptr": hex(alloc.multicast_ptr),
+                    "peer_ptrs": [hex(p) for p in alloc.peer_ptrs],
+                }
+            except Exception as exc:
+                out[mode] = {
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            finally:
+                os.environ.pop("VLLM_DSV41_P2P_BACKEND", None)
+        out["last_backend_errors"] = dict(p2p_peer.LAST_BACKEND_ERRORS)
         return out
 
     _run_step("peer_allocation", _test_alloc)
