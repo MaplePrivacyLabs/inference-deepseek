@@ -1,0 +1,1291 @@
+diff --git a/vllm/models/common/ops/moe_tail_fusion/primitives.py b/vllm/models/common/ops/moe_tail_fusion/primitives.py
+index f811a36..96b8445 100644
+--- a/vllm/models/common/ops/moe_tail_fusion/primitives.py
++++ b/vllm/models/common/ops/moe_tail_fusion/primitives.py
+@@ -210,6 +210,94 @@ def store_global_u32(address: Int64, word: Uint32, *, loc=None, ip=None) -> None
+     )
+ 
+ 
++@dsl_user_op
++def store_local_u32(address: Int64, word: Uint32, *, loc=None, ip=None) -> None:
++    """GPU-scope relaxed 32-bit store for same-rank Lamport mailboxes."""
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip), word.ir_value(loc=loc, ip=ip)],
++        "st.relaxed.gpu.global.u32 [$0], $1;",
++        "l,r",
++        side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def store_local_u32x2(address: Int64, packed, *, loc=None, ip=None) -> None:
++    """GPU-scope relaxed 64-bit store for same-rank Lamport mailboxes."""
++    words = [packed[index].ir_value(loc=loc, ip=ip) for index in range(2)]
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip), *words],
++        "st.relaxed.gpu.global.v2.u32 [$0], {$1, $2};",
++        "l,r,r",
++        side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def store_local_u32x4(address: Int64, packed, *, loc=None, ip=None) -> None:
++    """GPU-scope relaxed 128-bit store for same-rank Lamport mailboxes."""
++    words = [packed[index].ir_value(loc=loc, ip=ip) for index in range(4)]
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip), *words],
++        "st.relaxed.gpu.global.v4.u32 [$0], {$1, $2, $3, $4};",
++        "l,r,r,r,r",
++        side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def store_peer_u32(address: Int64, word: Uint32, *, loc=None, ip=None) -> None:
++    """System-scope relaxed 32-bit store for cross-GPU NVLink P2P mailboxes."""
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip), word.ir_value(loc=loc, ip=ip)],
++        "st.relaxed.sys.global.u32 [$0], $1;",
++        "l,r",
++        side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def store_peer_u32x2(address: Int64, packed, *, loc=None, ip=None) -> None:
++    """System-scope relaxed 64-bit store for cross-GPU NVLink P2P mailboxes."""
++    words = [packed[index].ir_value(loc=loc, ip=ip) for index in range(2)]
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip), *words],
++        "st.relaxed.sys.global.v2.u32 [$0], {$1, $2};",
++        "l,r,r",
++        side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def store_peer_u32x4(address: Int64, packed, *, loc=None, ip=None) -> None:
++    """System-scope relaxed 128-bit store for cross-GPU NVLink P2P mailboxes."""
++    words = [packed[index].ir_value(loc=loc, ip=ip) for index in range(4)]
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip), *words],
++        "st.relaxed.sys.global.v4.u32 [$0], {$1, $2, $3, $4};",
++        "l,r,r,r,r",
++        side_effects=True,
++        loc=loc,
++        ip=ip,
++    )
++
++
+ @dsl_user_op
+ def red_async_release_gpu_add_u32(
+     pointer: cute.Pointer, value: Uint32, *, loc=None, ip=None
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_gather.py b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_gather.py
+index b9be660..c7d287b 100644
+--- a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_gather.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_gather.py
+@@ -87,6 +87,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
+ from vllm.distributed import get_tp_group
+ from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
+ 
++from .p2p_peer import allocate_peer_buffer
++
+ THREADS = 128
+ PACK_BYTES = 16
+ GENERATIONS = 3
+@@ -200,13 +202,81 @@ def _arrive(address: Int64, *, loc=None, ip=None) -> Uint32:
+     )
+ 
+ 
++@dsl_user_op
++def _load_u64(address: Int64, *, loc=None, ip=None) -> Int64:
++    return Int64(
++        _asm(
++            T.i64(),
++            [address.ir_value(loc=loc, ip=ip)],
++            "ld.global.nc.u64 $0, [$1];",
++            "=l,l",
++            loc=loc,
++            ip=ip,
++        )
++    )
++
++
++@dsl_user_op
++def _store_local_u32x4(
++    address: Int64,
++    w0: Uint32,
++    w1: Uint32,
++    w2: Uint32,
++    w3: Uint32,
++    *,
++    loc=None,
++    ip=None,
++) -> None:
++    """GPU-scope relaxed 16-byte store for same-rank Lamport mailboxes."""
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip)]
++        + [word.ir_value(loc=loc, ip=ip) for word in (w0, w1, w2, w3)],
++        "st.relaxed.gpu.global.v4.u32 [$0], {$1, $2, $3, $4};",
++        "l,r,r,r,r",
++        loc=loc,
++        ip=ip,
++    )
++
++
++@dsl_user_op
++def _store_peer_u32x4(
++    address: Int64,
++    w0: Uint32,
++    w1: Uint32,
++    w2: Uint32,
++    w3: Uint32,
++    *,
++    loc=None,
++    ip=None,
++) -> None:
++    """System-scope relaxed 16-byte store for cross-GPU NVLink P2P mailboxes."""
++    _asm(
++        None,
++        [address.ir_value(loc=loc, ip=ip)]
++        + [word.ir_value(loc=loc, ip=ip) for word in (w0, w1, w2, w3)],
++        "st.relaxed.sys.global.v4.u32 [$0], {$1, $2, $3, $4};",
++        "l,r,r,r,r",
++        loc=loc,
++        ip=ip,
++    )
++
++
+ class _AllGatherKernel:
+     """One thread a 16-byte pack of the rank's input, `THREADS` a CTA."""
+ 
+-    def __init__(self, rank: int, world_size: int, rank_packs: int) -> None:
++    def __init__(
++        self,
++        rank: int,
++        world_size: int,
++        rank_packs: int,
++        *,
++        unicast_peers: bool = False,
++    ) -> None:
+         self.rank = rank
+         self.world_size = world_size
+         self.rank_packs = rank_packs
++        self.unicast_peers = unicast_peers
+ 
+     @cute.jit
+     def __call__(
+@@ -277,7 +347,19 @@ class _AllGatherKernel:
+             if w3 == Uint32(SENTINEL):
+                 w3 = Uint32(0)
+             slot = base + Int64(self.rank * self.rank_packs)
+-            _store_u32x4(multicast + slot * PACK_BYTES, w0, w1, w2, w3, True)
++            if cutlass.const_expr(self.unicast_peers):
++                for dst in cutlass.range_constexpr(self.world_size):
++                    peer_mailbox = _load_u64(multicast + Int64(dst) * 8)
++                    if cutlass.const_expr(dst == self.rank):
++                        _store_local_u32x4(
++                            peer_mailbox + slot * PACK_BYTES, w0, w1, w2, w3
++                        )
++                    else:
++                        _store_peer_u32x4(
++                            peer_mailbox + slot * PACK_BYTES, w0, w1, w2, w3
++                        )
++            else:
++                _store_u32x4(multicast + slot * PACK_BYTES, w0, w1, w2, w3, True)
+         cute.arch.griddepcontrol_launch_dependents()
+ 
+         # Every rank's slot, this rank's own included: its multicast copy must
+@@ -343,10 +425,30 @@ class LamportAllGather:
+         self.rank_capacity_bytes = rank_capacity_bytes
+         rank_packs = rank_capacity_bytes // PACK_BYTES
+         device = torch.device(device)
++        cpu_group = get_tp_group().cpu_group
+         with torch.accelerator.device_index(device.index):
++            alloc = allocate_peer_buffer(
++                (GENERATIONS * world_size * rank_packs * PACK_BYTES // 4,),
++                torch.int32,
++                device,
++                group,
++                cpu_group=cpu_group,
++            )
++            self._mailbox = alloc.tensor
++            self._mailbox_handle = alloc.handle
++            self._multicast = alloc.multicast_ptr
++            self._peer_mailboxes_tensor = alloc.peers_tensor
++            self._use_unicast = self._multicast == 0
++            self._publish_target_addr = (
++                int(self._peer_mailboxes_tensor.data_ptr())
++                if self._use_unicast
++                else self._multicast
++            )
+             # cute.compile returns an untyped JIT executor.
+             self._kernel: Any = cute.compile(
+-                _AllGatherKernel(rank, world_size, rank_packs),
++                _AllGatherKernel(
++                    rank, world_size, rank_packs, unicast_peers=self._use_unicast
++                ),
+                 Int64(0),
+                 Int64(0),
+                 Int64(0),
+@@ -355,16 +457,6 @@ class LamportAllGather:
+                 Int32(1),
+                 make_fake_stream(),
+             )
+-            self._mailbox = symm_mem.empty(
+-                (GENERATIONS * world_size * rank_packs * PACK_BYTES // 4,),
+-                dtype=torch.int32,
+-                device=device,
+-            )
+-            self._mailbox_handle = symm_mem.rendezvous(self._mailbox, group)
+-            multicast = int(self._mailbox_handle.multicast_ptr or 0)
+-            if not multicast or multicast % PACK_BYTES:
+-                raise RuntimeError("NVLink multicast mapping is unavailable")
+-            self._multicast = multicast
+             # Every slot starts as the sentinel.
+             self._mailbox.fill_(-(2**31))
+             self._state = torch.zeros(2, dtype=torch.int32, device=device)
+@@ -397,7 +489,7 @@ class LamportAllGather:
+             Int64(inp.data_ptr()),
+             Int64(out.data_ptr()),
+             Int64(self._mailbox.data_ptr()),
+-            Int64(self._multicast),
++            Int64(self._publish_target_addr),
+             Int64(self._state.data_ptr()),
+             Int32(inp.nbytes // PACK_BYTES),
+             current_cu_stream(),
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py
+index ce43312..2825194 100644
+--- a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py
+@@ -60,6 +60,7 @@ bit-identical to `mxfp8_quantize` of the BF16 output, without its launch.
+ from __future__ import annotations
+ 
+ import math
++import os
+ from typing import Any, NamedTuple
+ 
+ import cuda.bindings.driver as cuda
+@@ -105,12 +106,20 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
+     store_global_u32x2,
+     store_global_u32x4,
+     store_lamport_sentinel_u32x4,
++    store_local_u32,
++    store_local_u32x2,
++    store_local_u32x4,
++    store_peer_u32,
++    store_peer_u32x2,
++    store_peer_u32x4,
+     store_shared_cluster_f32,
+     to_cute,
+     to_cute_dynamic,
+ )
+ from vllm.models.deepseek_v41.common.ops.query_quant import mxfp8_scale_bytes
+ 
++from .p2p_peer import allocate_peer_buffer
++
+ # The fewest rows reduced with the two-shot (BT) protocol, for the plain
+ # all-reduce and for the MoE finalize (whose publish also folds the top-k
+ # rows and the shared expert); fewer use LL. BT reads each contribution once,
+@@ -145,12 +154,14 @@ class _SharedOnlyPublishDeviceKernel:
+         release_before_store: bool,
+         enable_pdl: bool,
+         owner_capacity: int | None = None,
++        unicast_peers: bool = False,
+     ) -> None:
+         if elements_per_thread not in (1, QUAD_BF16, VEC_BF16):
+             raise ValueError("elements_per_thread must be 1, 4, or 8")
+         if owner_capacity is not None and elements_per_thread != VEC_BF16:
+             raise ValueError("the owner (BT) publish stores 8-element fragments")
+         self.owner_capacity = owner_capacity
++        self.unicast_peers = unicast_peers
+         if hidden <= 0 or hidden % elements_per_thread:
+             raise ValueError("hidden must divide evenly across thread fragments")
+         self.hidden = hidden
+@@ -264,30 +275,81 @@ class _SharedOnlyPublishDeviceKernel:
+                     (Int64(stage) * self.tp + self.rank) * self.capacity_m
+                     + Int64(token)
+                 ) * self.hidden + Int64(fragment)
+-                stmc_bf16x2(
+-                    contribution_mailbox_multicast_address + mailbox_element * 2,
+-                    packed_word,
+-                )
++                if cutlass.const_expr(self.unicast_peers):
++                    for peer_rank in cutlass.range_constexpr(self.tp):
++                        peer_mailbox = load_global_u64(
++                            contribution_mailbox_multicast_address
++                            + Int64(peer_rank) * 8
++                        )
++                        if cutlass.const_expr(peer_rank == self.rank):
++                            store_local_u32(
++                                peer_mailbox + mailbox_element * 2,
++                                packed_word,
++                            )
++                        else:
++                            store_peer_u32(
++                                peer_mailbox + mailbox_element * 2,
++                                packed_word,
++                            )
++                else:
++                    stmc_bf16x2(
++                        contribution_mailbox_multicast_address + mailbox_element * 2,
++                        packed_word,
++                    )
+         elif cutlass.const_expr(self.elements_per_thread == QUAD_BF16):
+             if fragment < self.fragments:
+                 mailbox_element = (
+                     (Int64(stage) * self.tp + self.rank) * self.capacity_m
+                     + Int64(token)
+                 ) * self.hidden + Int64(fragment) * QUAD_BF16
+-                stmc_bf16x4(
+-                    contribution_mailbox_multicast_address + mailbox_element * 2,
+-                    packed_words,
+-                )
++                if cutlass.const_expr(self.unicast_peers):
++                    for peer_rank in cutlass.range_constexpr(self.tp):
++                        peer_mailbox = load_global_u64(
++                            contribution_mailbox_multicast_address
++                            + Int64(peer_rank) * 8
++                        )
++                        if cutlass.const_expr(peer_rank == self.rank):
++                            store_local_u32x2(
++                                peer_mailbox + mailbox_element * 2,
++                                packed_words,
++                            )
++                        else:
++                            store_peer_u32x2(
++                                peer_mailbox + mailbox_element * 2,
++                                packed_words,
++                            )
++                else:
++                    stmc_bf16x4(
++                        contribution_mailbox_multicast_address + mailbox_element * 2,
++                        packed_words,
++                    )
+         elif cutlass.const_expr(self.owner_capacity is None):
+             if fragment < self.fragments:
+                 mailbox_element = (
+                     (Int64(stage) * self.tp + self.rank) * self.capacity_m
+                     + Int64(token)
+                 ) * self.hidden + Int64(fragment) * VEC_BF16
+-                stmc_bf16x8(
+-                    contribution_mailbox_multicast_address + mailbox_element * 2,
+-                    packed_words,
+-                )
++                if cutlass.const_expr(self.unicast_peers):
++                    for peer_rank in cutlass.range_constexpr(self.tp):
++                        peer_mailbox = load_global_u64(
++                            contribution_mailbox_multicast_address
++                            + Int64(peer_rank) * 8
++                        )
++                        if cutlass.const_expr(peer_rank == self.rank):
++                            store_local_u32x4(
++                                peer_mailbox + mailbox_element * 2,
++                                packed_words,
++                            )
++                        else:
++                            store_peer_u32x4(
++                                peer_mailbox + mailbox_element * 2,
++                                packed_words,
++                            )
++                else:
++                    stmc_bf16x8(
++                        contribution_mailbox_multicast_address + mailbox_element * 2,
++                        packed_words,
++                    )
+         else:
+             if fragment < self.fragments:
+                 mailbox_element = (
+@@ -297,7 +359,10 @@ class _SharedOnlyPublishDeviceKernel:
+                 owner_mailbox = load_global_u64(
+                     contribution_mailbox_multicast_address + Int64(token % self.tp) * 8
+                 )
+-                store_global_u32x4(owner_mailbox + mailbox_element * 2, packed_words)
++                if cutlass.const_expr(self.unicast_peers):
++                    store_peer_u32x4(owner_mailbox + mailbox_element * 2, packed_words)
++                else:
++                    store_global_u32x4(owner_mailbox + mailbox_element * 2, packed_words)
+ 
+         if cutlass.const_expr(not self.release_before_store):
+             if block == 0 and tidx == 0:
+@@ -331,6 +396,7 @@ class _QuadFinalizePublishDeviceKernel:
+         fp32_weights: bool = False,
+         owner_capacity: int | None = None,
+         elements_per_thread: int = QUAD_BF16,
++        unicast_peers: bool = False,
+     ) -> None:
+         if elements_per_thread not in (QUAD_BF16, VEC_BF16):
+             raise ValueError("elements_per_thread must be 4 or 8")
+@@ -348,6 +414,9 @@ class _QuadFinalizePublishDeviceKernel:
+         )
+         self.store_multicast = stmc_bf16x4 if quad else stmc_bf16x8
+         self.store_unicast = store_global_u32x2 if quad else store_global_u32x4
++        self.store_local = store_local_u32x2 if quad else store_local_u32x4
++        self.store_peer = store_peer_u32x2 if quad else store_peer_u32x4
++        self.unicast_peers = unicast_peers
+         # As in _SharedOnlyPublishDeviceKernel: None for LL, else BT.
+         self.owner_capacity = owner_capacity
+         self.hidden = hidden
+@@ -567,10 +636,27 @@ class _QuadFinalizePublishDeviceKernel:
+                     (Int64(stage) * self.tp + self.rank) * self.capacity_m
+                     + Int64(token)
+                 ) * self.hidden + Int64(fragment) * self.elements
+-                self.store_multicast(
+-                    contribution_mailbox_multicast_address + mailbox_element * 2,
+-                    packed,
+-                )
++                if cutlass.const_expr(self.unicast_peers):
++                    for peer_rank in cutlass.range_constexpr(self.tp):
++                        peer_mailbox = load_global_u64(
++                            contribution_mailbox_multicast_address
++                            + Int64(peer_rank) * 8
++                        )
++                        if cutlass.const_expr(peer_rank == self.rank):
++                            self.store_local(
++                                peer_mailbox + mailbox_element * 2,
++                                packed,
++                            )
++                        else:
++                            self.store_peer(
++                                peer_mailbox + mailbox_element * 2,
++                                packed,
++                            )
++                else:
++                    self.store_multicast(
++                        contribution_mailbox_multicast_address + mailbox_element * 2,
++                        packed,
++                    )
+             else:
+                 mailbox_element = (
+                     (Int64(stage) * self.tp + self.rank) * self.owner_capacity
+@@ -579,7 +665,10 @@ class _QuadFinalizePublishDeviceKernel:
+                 owner_mailbox = load_global_u64(
+                     contribution_mailbox_multicast_address + Int64(token % self.tp) * 8
+                 )
+-                self.store_unicast(owner_mailbox + mailbox_element * 2, packed)
++                if cutlass.const_expr(self.unicast_peers):
++                    self.store_peer(owner_mailbox + mailbox_element * 2, packed)
++                else:
++                    self.store_unicast(owner_mailbox + mailbox_element * 2, packed)
+ 
+         if block == 0 and tidx == 0:
+             store_global_u32(
+@@ -608,6 +697,7 @@ class _OwnerReduceMulticastDeviceKernel:
+         owner_capacity: int,
+         threads: int,
+         enable_pdl: bool,
++        unicast_peers: bool = False,
+     ) -> None:
+         self.hidden = hidden
+         self.tp = tp
+@@ -616,6 +706,7 @@ class _OwnerReduceMulticastDeviceKernel:
+         self.owner_capacity = owner_capacity
+         self.threads = threads
+         self.enable_pdl = enable_pdl
++        self.unicast_peers = unicast_peers
+         self.fragments = hidden // VEC_BF16
+         self.ctas_per_token = math.ceil(self.fragments / threads)
+ 
+@@ -693,12 +784,29 @@ class _OwnerReduceMulticastDeviceKernel:
+             reduced_element = (
+                 Int64(stage) * self.capacity_m + Int64(token)
+             ) * self.hidden + Int64(fragment) * VEC_BF16
+-            stmc_bf16x8(
+-                reduced_mailbox_multicast_address + reduced_element * 2,
+-                sanitize_negative_zero_u32x4(
+-                    bf16x8_to_packed_u32x4(reduced.load().to(BFloat16))
+-                ),
++            reduced_packed = sanitize_negative_zero_u32x4(
++                bf16x8_to_packed_u32x4(reduced.load().to(BFloat16))
+             )
++            if cutlass.const_expr(self.unicast_peers):
++                for peer_rank in cutlass.range_constexpr(self.tp):
++                    peer_reduced = load_global_u64(
++                        reduced_mailbox_multicast_address + Int64(peer_rank) * 8
++                    )
++                    if cutlass.const_expr(peer_rank == self.rank):
++                        store_local_u32x4(
++                            peer_reduced + reduced_element * 2,
++                            reduced_packed,
++                        )
++                    else:
++                        store_peer_u32x4(
++                            peer_reduced + reduced_element * 2,
++                            reduced_packed,
++                        )
++            else:
++                stmc_bf16x8(
++                    reduced_mailbox_multicast_address + reduced_element * 2,
++                    reduced_packed,
++                )
+ 
+         if block == 0 and tidx == 0:
+             store_global_u32(
+@@ -1225,7 +1333,25 @@ class AllReduceMHC:
+         # LL_FINALIZE_..._H5120_K* presets: a cluster of 5 x 128 threads covers
+         # a 640-fragment token in one fully used trip, and the finalize stages
+         # all top_k rows at once.
++        cpu_group = get_tp_group().cpu_group
+         with torch.accelerator.device_index(device.index):
++            ll_alloc = allocate_peer_buffer(
++                (LAMPORT_GENERATIONS, tp, capacity, hidden),
++                torch.bfloat16,
++                device,
++                group,
++                cpu_group=cpu_group,
++            )
++            self._mailbox = ll_alloc.tensor
++            self._mailbox_handle = ll_alloc.handle
++            self._multicast = ll_alloc.multicast_ptr
++            self._peer_mailboxes = ll_alloc.peer_ptrs
++            self._peer_mailboxes_tensor = ll_alloc.peers_tensor
++            self._use_unicast = self._multicast == 0
++            # Every slot starts as the Lamport sentinel, BF16 negative zero.
++            self._mailbox.view(torch.int16).fill_(-32768)
++            self._stage_state = torch.zeros(2, dtype=torch.int32, device=device)
++
+             self._publish = cute.compile(
+                 _SharedOnlyPublishDeviceKernel(
+                     hidden=hidden,
+@@ -1236,6 +1362,7 @@ class AllReduceMHC:
+                     threads=128,
+                     release_before_store=False,
+                     enable_pdl=True,
++                    unicast_peers=self._use_unicast,
+                 ),
+                 make_fake_dynamic_compact_tensor(
+                     BFloat16, alignment=16, divisibility=hidden
+@@ -1260,6 +1387,7 @@ class AllReduceMHC:
+                     enable_pdl=True,
+                     prefetch_group=top_k,
+                     fp32_weights=True,
++                    unicast_peers=self._use_unicast,
+                 ),
+                 make_fake_dynamic_compact_tensor(
+                     BFloat16, alignment=16, divisibility=hidden
+@@ -1282,13 +1410,26 @@ class AllReduceMHC:
+             # (thresholds above its capacity) builds none of its kernels or
+             # buffers. Tokens are owned round-robin, so a rank owns at most
+             # owner_capacity of a call's rows.
+-            bt_enabled = capacity >= BT_MIN_ROWS
+-            self.bt_min_rows = BT_MIN_ROWS if bt_enabled else capacity + 1
++            bt_min_rows = max(
++                1, int(os.getenv("VLLM_DSV41_BT_MIN_ROWS", str(BT_MIN_ROWS)))
++            )
++            bt_min_finalize_rows = max(
++                1,
++                int(
++                    os.getenv(
++                        "VLLM_DSV41_BT_MIN_FINALIZE_ROWS",
++                        str(BT_MIN_FINALIZE_ROWS),
++                    )
++                ),
++            )
++            bt_enabled = capacity >= min(bt_min_rows, bt_min_finalize_rows)
++            self.bt_min_rows = bt_min_rows if bt_enabled else capacity + 1
+             self.bt_min_finalize_rows = (
+-                BT_MIN_FINALIZE_ROWS if bt_enabled else capacity + 1
++                bt_min_finalize_rows if bt_enabled else capacity + 1
+             )
+             self._owner_capacity = owner_capacity = math.ceil(capacity / tp)
+             if bt_enabled:
++                self._allocate_bt(group, cpu_group, tp, capacity, owner_capacity, device)
+                 self._compile_bt(hidden, top_k, tp, rank, capacity, owner_capacity)
+             # Stand-ins for the MXFP8 outputs of the unquantized variants,
+             # which never touch them.
+@@ -1378,22 +1519,6 @@ class AllReduceMHC:
+                 self._no_norm_weight = torch.empty(
+                     hidden, dtype=torch.bfloat16, device=device
+                 )
+-
+-            self._mailbox = symm_mem.empty(
+-                (LAMPORT_GENERATIONS, tp, capacity, hidden),
+-                dtype=torch.bfloat16,
+-                device=device,
+-            )
+-            self._mailbox_handle = symm_mem.rendezvous(self._mailbox, group)
+-            multicast = int(self._mailbox_handle.multicast_ptr or 0)
+-            if not multicast or multicast % 16:
+-                raise RuntimeError("NVLink multicast mapping is unavailable")
+-            self._multicast = multicast
+-            # Every slot starts as the Lamport sentinel, BF16 negative zero.
+-            self._mailbox.view(torch.int16).fill_(-32768)
+-            self._stage_state = torch.zeros(2, dtype=torch.int32, device=device)
+-            if bt_enabled:
+-                self._allocate_bt(group, tp, capacity, owner_capacity, device)
+             torch.accelerator.synchronize()
+         dist.barrier(group=group)
+ 
+@@ -1418,6 +1543,7 @@ class AllReduceMHC:
+                 release_before_store=False,
+                 enable_pdl=True,
+                 owner_capacity=owner_capacity,
++                unicast_peers=self._use_unicast,
+             ),
+             make_fake_dynamic_compact_tensor(
+                 BFloat16, alignment=16, divisibility=hidden
+@@ -1443,6 +1569,7 @@ class AllReduceMHC:
+                 fp32_weights=True,
+                 owner_capacity=owner_capacity,
+                 elements_per_thread=VEC_BF16,
++                unicast_peers=self._use_unicast,
+             ),
+             make_fake_dynamic_compact_tensor(
+                 BFloat16, alignment=16, divisibility=hidden
+@@ -1469,6 +1596,7 @@ class AllReduceMHC:
+                     owner_capacity=owner_capacity,
+                     threads=threads,
+                     enable_pdl=True,
++                    unicast_peers=(self._bt_multicast == 0),
+                 ),
+                 make_fake_compact_tensor(
+                     BFloat16,
+@@ -1486,43 +1614,40 @@ class AllReduceMHC:
+     def _allocate_bt(
+         self,
+         group: dist.ProcessGroup,
++        cpu_group: dist.ProcessGroup | None,
+         tp: int,
+         capacity: int,
+         owner_capacity: int,
+         device: torch.device,
+     ) -> None:
+         """Allocate the BT mailboxes (collective over `group`)."""
+-        # BT: contributions [generation][source rank][owned token] on each
+-        # owner, stored by unicast through a table of the owners' addresses,
+-        # and the owners' sums [generation][token] on every rank.
+-        self._bt_mailbox = symm_mem.empty(
++        bt_mb_alloc = allocate_peer_buffer(
+             (LAMPORT_GENERATIONS, tp, owner_capacity, self.hidden_size),
+-            dtype=torch.bfloat16,
+-            device=device,
+-        )
+-        self._bt_mailbox_handle = symm_mem.rendezvous(self._bt_mailbox, group)
+-        # get_remote_tensor keeps the rendezvous offset of a pooled buffer.
+-        owner_mailboxes = [
+-            self._bt_mailbox_handle.get_remote_tensor(
+-                peer, self._bt_mailbox.shape, self._bt_mailbox.dtype
+-            ).data_ptr()
+-            for peer in range(tp)
+-        ]
+-        if not all(owner_mailboxes):
+-            raise RuntimeError("NVLink peer mapping is unavailable")
+-        self._bt_owner_mailboxes = torch.tensor(
+-            owner_mailboxes, dtype=torch.int64, device=device
++            torch.bfloat16,
++            device,
++            group,
++            cpu_group=cpu_group,
+         )
+-        self._bt_reduced = symm_mem.empty(
++        self._bt_mailbox = bt_mb_alloc.tensor
++        self._bt_mailbox_handle = bt_mb_alloc.handle
++        self._bt_owner_mailboxes = bt_mb_alloc.peers_tensor
++
++        bt_red_alloc = allocate_peer_buffer(
+             (LAMPORT_GENERATIONS, capacity, self.hidden_size),
+-            dtype=torch.bfloat16,
+-            device=device,
++            torch.bfloat16,
++            device,
++            group,
++            cpu_group=cpu_group,
++        )
++        self._bt_reduced = bt_red_alloc.tensor
++        self._bt_reduced_handle = bt_red_alloc.handle
++        self._bt_multicast = bt_red_alloc.multicast_ptr
++        self._bt_reduced_peers_tensor = bt_red_alloc.peers_tensor
++        self._bt_reduced_target = (
++            self._bt_multicast
++            if self._bt_multicast
++            else int(self._bt_reduced_peers_tensor.data_ptr())
+         )
+-        self._bt_reduced_handle = symm_mem.rendezvous(self._bt_reduced, group)
+-        bt_multicast = int(self._bt_reduced_handle.multicast_ptr or 0)
+-        if not bt_multicast or bt_multicast % 16:
+-            raise RuntimeError("NVLink multicast mapping is unavailable")
+-        self._bt_multicast = bt_multicast
+         self._bt_mailbox.view(torch.int16).fill_(-32768)
+         self._bt_reduced.view(torch.int16).fill_(-32768)
+         self._bt_stage_state = torch.zeros(2, dtype=torch.int32, device=device)
+@@ -1633,12 +1758,18 @@ class AllReduceMHC:
+ 
+     def _publish_target(self, bt: bool) -> tuple[cute.Tensor, Int64]:
+         """The publish kernels' generation state and mailbox address: LL's
+-        multicast mailbox, or BT's table of the owners' mailboxes."""
++        multicast mailbox (or unicast peer table), or BT's table of the
++        owners' mailboxes."""
+         if bt:
+             return to_cute(self._bt_stage_state, 4), Int64(
+                 self._bt_owner_mailboxes.data_ptr()
+             )
+-        return to_cute(self._stage_state, 4), Int64(self._multicast)
++        target = (
++            int(self._peer_mailboxes_tensor.data_ptr())
++            if self._use_unicast
++            else self._multicast
++        )
++        return to_cute(self._stage_state, 4), Int64(target)
+ 
+     def _check(
+         self,
+@@ -1741,7 +1872,7 @@ class AllReduceMHC:
+             self._owner_reduce[32 if m <= 192 else 320](
+                 to_cute(self._bt_mailbox.flatten(), 16),
+                 to_cute(self._bt_stage_state, 4),
+-                Int64(self._bt_multicast),
++                Int64(self._bt_reduced_target),
+                 Int32(m),
+                 current_cu_stream(),
+             )
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py
+new file mode 100644
+index 0000000..be04942
+--- /dev/null
++++ b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py
+@@ -0,0 +1,360 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Peer-accessible GPU buffer allocation for Lamport collectives under
++Confidential Compute (unicast P2P fallback when NVLink multicast / symm_mem
++multicast is unavailable)."""
++
++from __future__ import annotations
++
++import ctypes
++import math
++import os
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++import torch.distributed as dist
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_CUDA_IPC_HANDLE_SIZE = 64
++_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
++_CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
++
++_DTYPE_TYPESTR: dict[torch.dtype, str] = {
++    torch.uint8: "|u1",
++    torch.int8: "|i1",
++    torch.int16: "<i2",
++    torch.int32: "<i4",
++    torch.int64: "<i8",
++    torch.float16: "<f2",
++    torch.float32: "<f4",
++}
++
++_cudart_lib: ctypes.CDLL | None = None
++
++
++def _cudart() -> ctypes.CDLL:
++    global _cudart_lib
++    if _cudart_lib is None:
++        for name in ("libcudart.so", "libcudart.so.12", "libcudart.so.13"):
++            try:
++                lib = ctypes.CDLL(name)
++                lib.cudaSetDevice.argtypes = [ctypes.c_int]
++                lib.cudaSetDevice.restype = ctypes.c_int
++                lib.cudaDeviceCanAccessPeer.argtypes = [
++                    ctypes.POINTER(ctypes.c_int),
++                    ctypes.c_int,
++                    ctypes.c_int,
++                ]
++                lib.cudaDeviceCanAccessPeer.restype = ctypes.c_int
++                lib.cudaDeviceEnablePeerAccess.argtypes = [
++                    ctypes.c_int,
++                    ctypes.c_uint,
++                ]
++                lib.cudaDeviceEnablePeerAccess.restype = ctypes.c_int
++                lib.cudaMalloc.argtypes = [
++                    ctypes.POINTER(ctypes.c_void_p),
++                    ctypes.c_size_t,
++                ]
++                lib.cudaMalloc.restype = ctypes.c_int
++                lib.cudaFree.argtypes = [ctypes.c_void_p]
++                lib.cudaFree.restype = ctypes.c_int
++                lib.cudaIpcGetMemHandle.argtypes = [
++                    ctypes.c_void_p,
++                    ctypes.c_void_p,
++                ]
++                lib.cudaIpcGetMemHandle.restype = ctypes.c_int
++                lib.cudaIpcOpenMemHandle.argtypes = [
++                    ctypes.POINTER(ctypes.c_void_p),
++                    ctypes.c_char * _CUDA_IPC_HANDLE_SIZE,
++                    ctypes.c_uint,
++                ]
++                lib.cudaIpcOpenMemHandle.restype = ctypes.c_int
++                lib.cudaIpcCloseMemHandle.argtypes = [ctypes.c_void_p]
++                lib.cudaIpcCloseMemHandle.restype = ctypes.c_int
++                _cudart_lib = lib
++                break
++            except OSError:
++                continue
++        if _cudart_lib is None:
++            raise RuntimeError("Could not load libcudart.so for CUDA IPC P2P")
++    return _cudart_lib
++
++
++def enable_peer_access(device_index: int, world_size: int) -> list[bool]:
++    """Enable direct P2P access from `device_index` to all other visible GPUs."""
++    rt = _cudart()
++    err = rt.cudaSetDevice(device_index)
++    if err != 0:
++        raise RuntimeError(f"cudaSetDevice({device_index}) failed: {err}")
++    n_dev = min(torch.cuda.device_count(), world_size)
++    access: list[bool] = []
++    for peer in range(n_dev):
++        if peer == device_index:
++            access.append(True)
++            continue
++        can = ctypes.c_int(0)
++        rc = rt.cudaDeviceCanAccessPeer(ctypes.byref(can), device_index, peer)
++        if rc != 0 or not can.value:
++            access.append(False)
++            continue
++        rc = rt.cudaDeviceEnablePeerAccess(peer, 0)
++        if rc not in (0, _CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED):
++            logger.warning(
++                "cudaDeviceEnablePeerAccess(%d -> %d) failed: %d",
++                device_index,
++                peer,
++                rc,
++            )
++            access.append(False)
++            continue
++        access.append(True)
++    return access
++
++
++def can_peer_access_all(world_size: int) -> bool:
++    """Whether the current CUDA device can directly P2P-access all peers."""
++    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
++        return False
++    dev = torch.cuda.current_device()
++    try:
++        rt = _cudart()
++        for peer in range(world_size):
++            if peer == dev:
++                continue
++            can = ctypes.c_int(0)
++            rc = rt.cudaDeviceCanAccessPeer(ctypes.byref(can), dev, peer)
++            if rc != 0 or not can.value:
++                return False
++        return True
++    except Exception:
++        return False
++
++
++class _CudaRawBuffer:
++    """Zero-copy `__cuda_array_interface__` view over a `cudaMalloc` pointer."""
++
++    def __init__(self, ptr: int, nbytes: int, owner: Any) -> None:
++        self._owner = owner
++        self.__cuda_array_interface__ = {
++            "shape": (nbytes,),
++            "typestr": "|u1",
++            "data": (ptr, False),
++            "version": 3,
++        }
++
++
++class CudaIpcPeerHandle:
++    """Owns a local `cudaMalloc` buffer and its opened remote IPC mappings."""
++
++    def __init__(
++        self,
++        device_index: int,
++        local_ptr: int,
++        remote_ptrs: list[int],
++    ) -> None:
++        self._device_index = device_index
++        self._local_ptr = local_ptr
++        self._remote_ptrs = remote_ptrs
++        self._closed = False
++
++    def close(self) -> None:
++        if self._closed:
++            return
++        self._closed = True
++        try:
++            rt = _cudart()
++            rt.cudaSetDevice(self._device_index)
++            for ptr in self._remote_ptrs:
++                if ptr:
++                    rt.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
++            if self._local_ptr:
++                rt.cudaFree(ctypes.c_void_p(self._local_ptr))
++        except Exception:
++            pass
++
++    def __del__(self) -> None:
++        self.close()
++
++
++@dataclass
++class PeerAllocation:
++    tensor: torch.Tensor
++    peer_ptrs: tuple[int, ...]
++    peers_tensor: torch.Tensor
++    multicast_ptr: int
++    backend: str
++    handle: Any
++
++
++def _as_typed_tensor(
++    raw_u8: torch.Tensor, shape: tuple[int, ...], dtype: torch.dtype
++) -> torch.Tensor:
++    return raw_u8.view(dtype).view(shape)
++
++
++def _allocate_cuda_ipc(
++    shape: tuple[int, ...],
++    dtype: torch.dtype,
++    device: torch.device,
++    group: dist.ProcessGroup,
++    cpu_group: dist.ProcessGroup | None,
++) -> PeerAllocation:
++    tp = dist.get_world_size(group)
++    rank = dist.get_rank(group)
++    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
++    access = enable_peer_access(dev_idx, tp)
++    if not all(access):
++        raise RuntimeError(f"CUDA P2P access unavailable on rank {rank}: {access}")
++
++    numel = math.prod(shape)
++    elem_bytes = torch.empty((), dtype=dtype).element_size()
++    nbytes = max(16, numel * elem_bytes)
++    # Round up to 256 bytes for clean alignment.
++    alloc_bytes = ((nbytes + 255) // 256) * 256
++
++    rt = _cudart()
++    rt.cudaSetDevice(dev_idx)
++    local_ptr_c = ctypes.c_void_p(0)
++    rc = rt.cudaMalloc(ctypes.byref(local_ptr_c), alloc_bytes)
++    if rc != 0 or not local_ptr_c.value:
++        raise RuntimeError(f"cudaMalloc({alloc_bytes}) failed: {rc}")
++    local_ptr = int(local_ptr_c.value)
++
++    ipc_handle = (ctypes.c_char * _CUDA_IPC_HANDLE_SIZE)()
++    rc = rt.cudaIpcGetMemHandle(ctypes.byref(ipc_handle), local_ptr_c)
++    if rc != 0:
++        rt.cudaFree(local_ptr_c)
++        raise RuntimeError(f"cudaIpcGetMemHandle failed: {rc}")
++
++    gather_group = cpu_group if cpu_group is not None else group
++    all_handles: list[bytes] = [b"" for _ in range(tp)]
++    dist.all_gather_object(all_handles, bytes(ipc_handle), group=gather_group)
++
++    peer_ptrs: list[int] = []
++    remote_ptrs: list[int] = []
++    for peer in range(tp):
++        if peer == rank:
++            peer_ptrs.append(local_ptr)
++            continue
++        h_arr = (ctypes.c_char * _CUDA_IPC_HANDLE_SIZE).from_buffer_copy(
++            all_handles[peer]
++        )
++        remote_ptr_c = ctypes.c_void_p(0)
++        rc = rt.cudaIpcOpenMemHandle(
++            ctypes.byref(remote_ptr_c),
++            h_arr,
++            _CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
++        )
++        if rc != 0 or not remote_ptr_c.value:
++            for opened in remote_ptrs:
++                rt.cudaIpcCloseMemHandle(ctypes.c_void_p(opened))
++            rt.cudaFree(local_ptr_c)
++            raise RuntimeError(
++                f"cudaIpcOpenMemHandle(rank={rank}, peer={peer}) failed: {rc}"
++            )
++        remote_ptr = int(remote_ptr_c.value)
++        remote_ptrs.append(remote_ptr)
++        peer_ptrs.append(remote_ptr)
++
++    handle_owner = CudaIpcPeerHandle(dev_idx, local_ptr, remote_ptrs)
++    raw_view = _CudaRawBuffer(local_ptr, nbytes, handle_owner)
++    with torch.cuda.device(dev_idx):
++        raw_u8 = torch.as_tensor(raw_view)
++    if raw_u8.data_ptr() != local_ptr:
++        handle_owner.close()
++        raise RuntimeError(
++            f"torch.as_tensor copied cudaMalloc buffer ({raw_u8.data_ptr()} != {local_ptr})"
++        )
++    tensor = _as_typed_tensor(raw_u8, shape, dtype)
++    peers_tensor = torch.tensor(peer_ptrs, dtype=torch.int64, device=device)
++    return PeerAllocation(
++        tensor=tensor,
++        peer_ptrs=tuple(peer_ptrs),
++        peers_tensor=peers_tensor,
++        multicast_ptr=0,
++        backend="cuda_ipc",
++        handle=(handle_owner, raw_view, raw_u8),
++    )
++
++
++def allocate_peer_buffer(
++    shape: tuple[int, ...],
++    dtype: torch.dtype,
++    device: torch.device,
++    group: dist.ProcessGroup,
++    *,
++    cpu_group: dist.ProcessGroup | None = None,
++    force_unicast: bool | None = None,
++) -> PeerAllocation:
++    """Allocate a TP-shared mailbox buffer across `group`.
++
++    Uses PyTorch symmetric memory when available (with multicast if present and
++    not forced to unicast), and falls back to raw `cudaMalloc` + CUDA IPC peer
++    mappings when symmetric memory or multicast is unavailable (e.g. under
++    Blackwell Confidential Compute with `allow-unencrypted-nvlink: false`).
++    """
++    if force_unicast is None:
++        force_unicast = os.getenv("VLLM_DSV41_UNICAST_P2P_MHC", "0") == "1"
++    tp = dist.get_world_size(group)
++    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
++    prefer_ipc = os.getenv("VLLM_DSV41_P2P_BACKEND", "").lower() == "cuda_ipc"
++
++    if not prefer_ipc:
++        import torch.distributed._symmetric_memory as symm_mem
++
++        symm_ok = False
++        tensor = None
++        handle = None
++        peer_ptrs: list[int] = []
++        multicast_ptr = 0
++        try:
++            tensor = symm_mem.empty(shape, dtype=dtype, device=device)
++            handle = symm_mem.rendezvous(tensor, group.group_name)
++            multicast_ptr = 0 if force_unicast else int(handle.multicast_ptr or 0)
++            if multicast_ptr % 16:
++                multicast_ptr = 0
++            peer_ptrs = []
++            for peer in range(tp):
++                if hasattr(handle, "get_remote_tensor"):
++                    pt = handle.get_remote_tensor(peer, tensor.shape, tensor.dtype)
++                else:
++                    pt = handle.get_buffer(peer, tensor.shape, tensor.dtype, 0)
++                peer_ptrs.append(int(pt.data_ptr()))
++            symm_ok = all(p != 0 and p % 16 == 0 for p in peer_ptrs)
++        except Exception as err:
++            logger.warning(
++                "symm_mem peer allocation failed on dev %d (%s); falling back to CUDA IPC",
++                dev_idx,
++                err,
++            )
++            symm_ok = False
++
++        # Agree across TP ranks so every rank picks the same backend.
++        sync_group = cpu_group if cpu_group is not None else group
++        use_cuda_sync = (
++            cpu_group is None and dist.get_backend(sync_group) == "nccl"
++        )
++        agree = torch.tensor(
++            [1 if symm_ok else 0],
++            dtype=torch.int32,
++            device=device if use_cuda_sync else "cpu",
++        )
++        dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=sync_group)
++        if agree.item() and tensor is not None:
++            enable_peer_access(dev_idx, tp)
++            peers_tensor = torch.tensor(peer_ptrs, dtype=torch.int64, device=device)
++            backend = "symm_mem_multicast" if multicast_ptr else "symm_mem_unicast"
++            return PeerAllocation(
++                tensor=tensor,
++                peer_ptrs=tuple(peer_ptrs),
++                peers_tensor=peers_tensor,
++                multicast_ptr=multicast_ptr,
++                backend=backend,
++                handle=handle,
++            )
++
++    return _allocate_cuda_ipc(shape, dtype, device, group, cpu_group)
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/mhc.py b/vllm/models/deepseek_v41/nvidia/ops/mhc.py
+index aef8446..e571bf7 100644
+--- a/vllm/models/deepseek_v41/nvidia/ops/mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/mhc.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Dispatch DSV4.1 mHC operations and overlap coefficient generation."""
+ 
++import os
+ from functools import cache, partial
+ from typing import TYPE_CHECKING, cast
+ 
+@@ -332,7 +333,13 @@ def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
+     # The custom all-reduce's MNNVL buffers succeed exactly when NVLink
+     # multicast does, which the fused kernel's own mailbox needs too.
+     comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
+-    return comm is not None and bool(comm.mnnvl_lamport_ag_multicast_ptr)
++    if comm is not None and bool(comm.mnnvl_lamport_ag_multicast_ptr):
++        return True
++    if os.getenv("VLLM_DSV41_UNICAST_P2P_MHC", "0") == "1" and has_cutedsl():
++        from .cute_dsl.p2p_peer import can_peer_access_all
++
++        return can_peer_access_all(tp_size)
++    return False
+ 
+ 
+ def mhc_all_reduce_max_tokens() -> int:
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py
+index ae58b20..d35d7b9 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py
+@@ -46,6 +46,10 @@ class BoundaryAllReduce(AllReduceMHC):
+         steps of fewer than `bt_min_rows` rows."""
+         return self._multicast, self._stage_state.data_ptr()
+ 
++    def publish_peers(self) -> tuple[int, ...]:
++        """Per-rank unicast mailbox addresses when NVLink multicast is unavailable."""
++        return self._peer_mailboxes
++
+     def mark_published(self, x: torch.Tensor) -> None:
+         """Record that `x`'s kernel published it; `__call__(x, ...)`, which
+         must come next, then launches only the consumer."""
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/publishing_gemm.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/publishing_gemm.py
+index 77129d7..7231982 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/publishing_gemm.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/publishing_gemm.py
+@@ -110,6 +110,8 @@ from vllm.models.common.ops.moe_tail_fusion.primitives import (
+     sanitize_negative_zero_u32x4,
+     shuffle_sync_idx_u32,
+     stmc_bf16x8,
++    store_local_u32x4,
++    store_peer_u32x4,
+ )
+ from vllm.models.deepseek_v41.common.ops.query_quant import mxfp8_scale_bytes
+ 
+@@ -163,15 +165,25 @@ class PublishingLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel)
+         rank: int,
+         capacity_m: int,
+         hidden: int,
++        mailbox_peers: tuple[int, ...] = (),
+         **kwargs,
+     ) -> None:
+         super().__init__(**kwargs)
+         if hidden % self.cta_m:
+             raise ValueError("hidden must tile into whole 128-column CTAs")
+-        # The 16-byte multicast stores and the stage words' 4-byte accesses.
+-        if mailbox_multicast % 16 or stage_state % 4:
+-            raise ValueError("misaligned mailbox or stage-state address")
++        # The 16-byte multicast/unicast stores and the stage words' 4-byte accesses.
++        if stage_state % 4:
++            raise ValueError("misaligned stage-state address")
++        if mailbox_multicast:
++            if mailbox_multicast % 16:
++                raise ValueError("misaligned mailbox multicast address")
++        else:
++            if len(mailbox_peers) != tp or any(
++                (not p) or (p % 16) for p in mailbox_peers
++            ):
++                raise ValueError("unicast publish requires aligned peer addresses")
+         self.mailbox_multicast = mailbox_multicast
++        self.mailbox_peers = mailbox_peers
+         self.stage_state = stage_state
+         self.tp = tp
+         self.rank = rank
+@@ -214,7 +226,20 @@ class PublishingLowLatencyBlockscaledGemmKernel(LowLatencyBlockscaledGemmKernel)
+                     (Int64(stage) * self.tp + self.rank) * self.capacity_m
+                     + Int64(token)
+                 ) * self.hidden + Int64(column)
+-                stmc_bf16x8(Int64(self.mailbox_multicast) + element * 2, clean)
++                if cutlass.const_expr(self.mailbox_multicast != 0):
++                    stmc_bf16x8(Int64(self.mailbox_multicast) + element * 2, clean)
++                else:
++                    for peer_idx in cutlass.range_constexpr(self.tp):
++                        if cutlass.const_expr(peer_idx == self.rank):
++                            store_local_u32x4(
++                                Int64(self.mailbox_peers[peer_idx]) + element * 2,
++                                clean,
++                            )
++                        else:
++                            store_peer_u32x4(
++                                Int64(self.mailbox_peers[peer_idx]) + element * 2,
++                                clean,
++                            )
+ 
+     @cute.jit
+     def epilog_warp(
+@@ -544,8 +569,10 @@ class PublishingMxfp8Linear:
+         cta_k, ab_stages, sfb_tmem_stages, split_k = tactic
+         all_reduce = self.all_reduce
+         multicast, stage_state = all_reduce.publish_target()
++        peers = all_reduce.publish_peers()
+         gemm = PublishingLowLatencyBlockscaledGemmKernel(
+             mailbox_multicast=multicast,
++            mailbox_peers=peers,
+             stage_state=stage_state,
+             tp=all_reduce.tp,
+             rank=all_reduce.rank,
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py
+index c359361..89573f0 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/sampling/sharded_markov.py
+@@ -264,31 +264,25 @@ class DSparkShardedMarkovSampler:
+ 
+     def _allocate_peer_buffer(self, size: int) -> tuple[torch.Tensor, list[int]]:
+         """The zeroed mailbox and staging buffer and every rank's mapping of it
+-        (symmetric memory for more than one rank)."""
++        (symmetric memory or CUDA IPC unicast P2P for more than one rank)."""
+         if self.group is None:
+             buffer = torch.zeros(size, dtype=torch.uint8, device=self.device)
+             return buffer, [buffer.data_ptr()]
+-        import torch.distributed._symmetric_memory as symm_mem
+-
+-        # The rendezvous is collective: agree on the allocation first, so that
+-        # a rank that failed it cannot leave its peers waiting there.
+-        buffer = None
+-        try:
+-            buffer = symm_mem.empty(size, dtype=torch.uint8, device=self.device)
+-        except RuntimeError as error:
+-            logger.warning("Symmetric memory allocation failed: %s", error)
+-        if not _all_ranks_true(self.group, buffer is not None):
+-            raise RuntimeError("symmetric memory allocation failed on a rank")
+-        assert buffer is not None
+-        self._handle = symm_mem.rendezvous(buffer, self.group.group_name)
+-        pointers = [
+-            self._handle.get_buffer(peer, (size,), torch.uint8, 0).data_ptr()
+-            for peer in range(self.world)
+-        ]
+-        buffer.zero_()
++        from ...ops.cute_dsl.p2p_peer import allocate_peer_buffer
++
++        alloc = allocate_peer_buffer(
++            (size,),
++            torch.uint8,
++            self.device,
++            self.group,
++            cpu_group=self.group,
++            force_unicast=True,
++        )
++        self._handle = alloc.handle
++        alloc.tensor.zero_()
+         torch.accelerator.synchronize(self.device)
+         dist.barrier(group=self.group)
+-        return buffer, pointers
++        return alloc.tensor, list(alloc.peer_ptrs)
+ 
+     def supports_batch(self, num_reqs: int) -> bool:
+         """Whether a batch of `num_reqs` request rows (padding included) can

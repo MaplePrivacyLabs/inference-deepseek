@@ -148,6 +148,11 @@ def copy_cache(source, ranks=1):
 
 def main():
     arguments = sys.argv[1:]
+    if arguments and arguments[0] == "--cc-p2p-probe":
+        os.execv(
+            sys.executable,
+            [sys.executable, "-I", "/opt/tinfoil/cc_p2p_probe.py", *arguments[1:]],
+        )
     command = [*SIDECAR_COMMAND, *arguments]
     # A launcher that starts as root, for workers with user ids of their own, fills the home directory as its owner.
     borrows = ids.wanted() and os.geteuid() == ids.ROOT
