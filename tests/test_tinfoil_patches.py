@@ -37,6 +37,8 @@ ACTIVE_VLLM_PATCHES = (
     "0108-upstream-69078-validate-image-file-sizes-before-loading.patch",
     "0109-upstream-69846-harden-decoded-image-size-checks.patch",
     "0200-cc-unicast-p2p-specialized-decode.patch",
+    "0210-upstream-64364-tp4-c1-specialized-decode.patch",
+    "0211-upstream-64701-mrv2-output-copy-gather-trim.patch",
 )
 
 ACTIVE_FLASHINFER_PATCHES = (
@@ -101,7 +103,7 @@ class TinfoilPatchApplier(unittest.TestCase):
             actual_hash = hashlib.sha256(target.read_bytes()).hexdigest()
             self.assertEqual(actual_hash, expected_hash, f"Checksum mismatch for {rel}")
             entries += 1
-        self.assertEqual(entries, 25)
+        self.assertEqual(entries, 27)
 
     def test_all_vendored_patches_parse_cleanly(self):
         for rel in ACTIVE_VLLM_PATCHES:

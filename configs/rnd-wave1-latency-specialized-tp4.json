@@ -14,7 +14,7 @@
   "containers": [
     {
       "name": "deepseek-v4-1-flash-1214",
-      "image": "ghcr.io/mapleprivacylabs/inference-deepseek@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "image": "ghcr.io/mapleprivacylabs/inference-deepseek@sha256:de2be4af9f34a26f60abd1f8132b20f1715e6690d91a49105f0aa9209a5bde95",
       "runtime": "nvidia",
       "read_only": true,
       "gpus": "all",
@@ -199,8 +199,10 @@
         "--attention-config",
         "{\"indexer_kv_dtype\":\"mxfp4\",\"indexer_sparse_logits\":true}",
         "--kernel-config",
-        "{\"enable_flashinfer_autotune\":true,\"enable_jit_warmup\":true}",
+        "{\"enable_flashinfer_autotune\":true,\"enable_jit_warmup\":true,\"sparse_indexer_topk_backend\":\"deep_select\"}",
         "--async-scheduling",
+        "--async-scheduling-depth",
+        "4",
         "--additional-config",
         "{\"decode_backend\":\"latency_specialized\",\"dspark_fused_markov\":true}",
         "--long-prefill-token-threshold",

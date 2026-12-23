@@ -77,6 +77,8 @@ COPY patches/0008-fail-one-request-on-unusable-multimodal-input.patch \
      patches/0108-upstream-69078-validate-image-file-sizes-before-loading.patch \
      patches/0109-upstream-69846-harden-decoded-image-size-checks.patch \
      patches/0200-cc-unicast-p2p-specialized-decode.patch \
+     patches/0210-upstream-64364-tp4-c1-specialized-decode.patch \
+     patches/0211-upstream-64701-mrv2-output-copy-gather-trim.patch \
      /tmp/patches/
 COPY patches/flashinfer/0007-flashinfer-globaltimer-include.patch \
      patches/flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch \
@@ -105,6 +107,8 @@ RUN python3 -B /tmp/apply_tinfoil_patches.py --recompile \
       /tmp/patches/0108-upstream-69078-validate-image-file-sizes-before-loading.patch \
       /tmp/patches/0109-upstream-69846-harden-decoded-image-size-checks.patch \
       /tmp/patches/0200-cc-unicast-p2p-specialized-decode.patch \
+      /tmp/patches/0210-upstream-64364-tp4-c1-specialized-decode.patch \
+      /tmp/patches/0211-upstream-64701-mrv2-output-copy-gather-trim.patch \
       /tmp/patches/flashinfer/0007-flashinfer-globaltimer-include.patch \
       /tmp/patches/flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch && \
     python3 -B /tmp/verify_sanitize_message.py && \

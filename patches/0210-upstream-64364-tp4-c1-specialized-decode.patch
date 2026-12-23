@@ -1,0 +1,3749 @@
+diff --git a/vllm/model_executor/layers/sparse_mqa_indexer.py b/vllm/model_executor/layers/sparse_mqa_indexer.py
+index 1751f25..97e19fb 100644
+--- a/vllm/model_executor/layers/sparse_mqa_indexer.py
++++ b/vllm/model_executor/layers/sparse_mqa_indexer.py
+@@ -120,6 +120,8 @@ class SparseMQAIndexer(nn.Module):
+         self.candidate_blocks = candidate_blocks
+         self.candidate_block_size = candidate_block_size
+         self.use_fp4_cache = dsa_indexer_uses_fp4(get_current_vllm_config())
++        # Set by a caller that has already reset the step's top-k rows.
++        self.skip_topk_buffer_clear = False
+ 
+     def _reserve_workspaces(self, device: torch.device) -> None:
+         """Profiling run: claim the K-gather workspace and the peak sparse
+@@ -160,7 +162,8 @@ class SparseMQAIndexer(nn.Module):
+         kv_cache = self.k_cache.kv_cache
+         topk_tokens = self.topk_tokens
+         topk_indices_buffer = self.topk_indices_buffer
+-        topk_indices_buffer[: hidden_states.shape[0]] = -1
++        if not self.skip_topk_buffer_clear:
++            topk_indices_buffer[: hidden_states.shape[0]] = -1
+         sparse_block_kv = metadata.sparse_block_kv
+ 
+         if metadata.num_prefills > 0:
+diff --git a/vllm/models/deepseek_v41/common/ops/query_quant.py b/vllm/models/deepseek_v41/common/ops/query_quant.py
+index f737ab1..02fd53b 100644
+--- a/vllm/models/deepseek_v41/common/ops/query_quant.py
++++ b/vllm/models/deepseek_v41/common/ops/query_quant.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++from typing import NamedTuple
++
+ import torch
+ 
+ from vllm.model_executor.layers.fusion.quant_activation import (
+@@ -33,7 +35,47 @@ def mxfp8_scale_bytes(tokens: int, width: int) -> int:
+     return triton.cdiv(tokens, 128) * 128 * triton.cdiv(width // 32, 4) * 4
+ 
+ 
+-@triton.jit(do_not_specialize=["num_tokens"])
++# The KV's GPT-J RoPE dims (its last ones) and a cos || sin row's width.
++ROPE_DIM = tl.constexpr(64)
++
++
++class KVCacheInsert(NamedTuple):
++    """A per-tensor FP8 paged cache that `fused_q_kv_rmsnorm_quant` also
++    writes the normalized KV into, byte for byte as
++    `torch.ops._C.fused_deepseek_v4_kv_rope_insert` writes it: the GPT-J RoPE
++    of the last 64 dims, then E4M3 of the KV over `scale`."""
++
++    # [blocks, block_size, KV width] float8_e4m3fn.
++    cache: torch.Tensor
++    # [<= tokens] int64, -1 for none; the tokens past it insert nothing.
++    slot_mapping: torch.Tensor
++    # [tokens] int64.
++    positions: torch.Tensor
++    # [max_position, 64] FP32: each position's 32 cos, then its 32 sin.
++    cos_sin_cache: torch.Tensor
++    block_size: int
++    # [1] FP32.
++    scale: torch.Tensor
++
++
++@triton.jit
++def _gptj_rope(even, odd, cos, sin):
++    """`even * cos - odd * sin` and `even * sin + odd * cos` contracted as
++    nvcc contracts them in `fused_deepseek_v4_kv_rope_insert`:
++    fma(even, cos, -(odd * sin)) and fma(even, sin, odd * cos)."""
++    return tl.inline_asm_elementwise(
++        "{\n.reg .f32 t;\n"
++        "mul.rn.f32 t, $3, $5;\nneg.f32 t, t;\nfma.rn.f32 $0, $2, $4, t;\n"
++        "mul.rn.f32 t, $3, $4;\nfma.rn.f32 $1, $2, $5, t;\n}",
++        "=f,=f,f,f,f,f",
++        [even, odd, cos, sin],
++        dtype=(tl.float32, tl.float32),
++        is_pure=True,
++        pack=1,
++    )
++
++
++@triton.jit(do_not_specialize=["num_tokens", "num_slots"])
+ def _q_kv_norm_quant_kernel(
+     q,
+     kv,
+@@ -51,16 +93,40 @@ def _q_kv_norm_quant_kernel(
+     BLOCK: tl.constexpr,
+     LAUNCH_PDL: tl.constexpr,
+     TRIGGER_FIRST: tl.constexpr,
++    cache=None,
++    slots=None,
++    positions=None,
++    cos_sin=None,
++    kv_scale=None,
++    num_slots=0,
++    block_stride=0,
++    token_stride=0,
++    CACHE_BLOCK: tl.constexpr = 1,
++    INSERT_KV: tl.constexpr = False,
+ ):
+     row = tl.program_id(0).to(tl.int64)
+     cols = tl.arange(0, BLOCK)
+-    if LAUNCH_PDL:
++    if LAUNCH_PDL and TRIGGER_FIRST:
+         # Dependents read the outputs only after their own grid-dependency
+         # wait, so triggering first only lets them launch sooner: a decode
+         # step's query projection then loads its weights while this kernel
+         # waits for its input.
+-        if TRIGGER_FIRST:
+-            tl.extra.cuda.gdc_launch_dependents()
++        tl.extra.cuda.gdc_launch_dependents()
++    if INSERT_KV:
++        # Step inputs and buffers set at load time, which no kernel of the
++        # step writes: loaded before the grid-dependency wait, but after the
++        # trigger, as the cos/sin addresses stall on the position load.
++        insert = (tl.program_id(1) == 1) & (row < num_slots)
++        slot = tl.load(slots + row, mask=insert, other=-1)
++        position = tl.load(positions + row, mask=insert, other=0)
++        pair = tl.arange(0, BLOCK // 2) - (KV_SIZE - ROPE_DIM) // 2
++        rope = insert & (pair >= 0) & (pair < ROPE_DIM // 2)
++        cos = tl.load(cos_sin + position * ROPE_DIM + pair, mask=rope, other=0.0)
++        sin = tl.load(
++            cos_sin + position * ROPE_DIM + ROPE_DIM // 2 + pair, mask=rope, other=0.0
++        )
++        kv_inv_scale = tl.math.div_rn(1.0, tl.load(kv_scale))
++    if LAUNCH_PDL:
+         tl.extra.cuda.gdc_wait()
+         if not TRIGGER_FIRST:
+             tl.extra.cuda.gdc_launch_dependents()
+@@ -93,6 +159,22 @@ def _q_kv_norm_quant_kernel(
+     elif row < num_tokens:
+         y = _norm_row(kv, kvw, row, kv_stride, eps, KV_SIZE, BLOCK)
+         tl.store(kvo + row * KV_SIZE + cols, y, cols < KV_SIZE)
++        if INSERT_KV:
++            # What fused_deepseek_v4_kv_rope_insert computes from kvo.
++            y = y.to(kvo.dtype.element_ty).to(tl.float32)
++            even, odd = tl.split(tl.reshape(y, (BLOCK // 2, 2)))
++            roped_even, roped_odd = _gptj_rope(even, odd, cos, sin)
++            even = tl.where(rope, roped_even, even)
++            odd = tl.where(rope, roped_odd, odd)
++            y = tl.reshape(tl.join(even, odd), (BLOCK,))
++            y = tl.minimum(tl.maximum(y * kv_inv_scale, -448.0), 448.0)
++            block = slot // CACHE_BLOCK
++            dst = (
++                cache
++                + block * block_stride
++                + (slot - block * CACHE_BLOCK) * token_stride
++            )
++            tl.store(dst + cols, y, (cols < KV_SIZE) & (slot >= 0))
+ 
+ 
+ def fused_q_kv_rmsnorm_quant(
+@@ -102,11 +184,13 @@ def fused_q_kv_rmsnorm_quant(
+     kv_weight: torch.Tensor,
+     eps: float,
+     early_trigger: bool = False,
++    kv_insert: KVCacheInsert | None = None,
+ ) -> tuple[QuantizedActivation, torch.Tensor]:
+     """Normalize Q/KV and quantize Q with FlashInfer's swizzled MXFP8 scales.
+     With `early_trigger`, the kernel triggers its PDL dependents before its
+     own grid-dependency wait, for a caller whose query projection loads its
+-    weights before its wait."""
++    weights before its wait. With `kv_insert`, it also inserts the
++    normalized KV into that cache."""
+     assert qr.ndim == kv.ndim == 2 and qr.shape[0] == kv.shape[0]
+     assert qr.stride(-1) == kv.stride(-1) == 1
+     assert q_weight.is_contiguous() and kv_weight.is_contiguous()
+@@ -122,6 +206,21 @@ def fused_q_kv_rmsnorm_quant(
+     if tokens:
+         block = triton.next_power_of_2(max(q_size, kv_size))
+         launch_pdl = current_platform.is_arch_support_pdl()
++        insert: dict[str, object] = {}
++        if kv_insert is not None:
++            cache = kv_insert.cache
++            insert = dict(
++                cache=cache,
++                slots=kv_insert.slot_mapping,
++                positions=kv_insert.positions,
++                cos_sin=kv_insert.cos_sin_cache,
++                kv_scale=kv_insert.scale,
++                num_slots=kv_insert.slot_mapping.shape[0],
++                block_stride=cache.stride(0),
++                token_stride=cache.stride(1),
++                CACHE_BLOCK=kv_insert.block_size,
++                INSERT_KV=True,
++            )
+         _q_kv_norm_quant_kernel[(padded_tokens, 2)](
+             qr,
+             kv,
+@@ -139,6 +238,7 @@ def fused_q_kv_rmsnorm_quant(
+             block,
+             launch_pdl,
+             launch_pdl and early_trigger,
++            **insert,
+             num_warps=8 if block >= 2048 else 4,
+             launch_pdl=launch_pdl,
+         )
+diff --git a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py
+index 2825194..d063849 100644
+--- a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/all_reduce_mhc.py
+@@ -397,6 +397,7 @@ class _QuadFinalizePublishDeviceKernel:
+         owner_capacity: int | None = None,
+         elements_per_thread: int = QUAD_BF16,
+         unicast_peers: bool = False,
++        trigger_after_wait: bool = False,
+     ) -> None:
+         if elements_per_thread not in (QUAD_BF16, VEC_BF16):
+             raise ValueError("elements_per_thread must be 4 or 8")
+@@ -434,6 +435,9 @@ class _QuadFinalizePublishDeviceKernel:
+         self.prefetch_group = prefetch_group
+         self.prefetch_groups = (top_k + prefetch_group - 1) // prefetch_group
+         self.fp32_weights = fp32_weights
++        # Trigger the consumer right after the wait so its prologue overlaps this
++        # kernel; its own wait still covers this whole grid.
++        self.trigger_after_wait = enable_pdl and trigger_after_wait
+ 
+     def smem_size_in_bytes(self) -> int:
+         return self.top_k * 8
+@@ -535,6 +539,8 @@ class _QuadFinalizePublishDeviceKernel:
+ 
+         if cutlass.const_expr(self.enable_pdl):
+             cute.arch.griddepcontrol_wait()
++        if cutlass.const_expr(self.trigger_after_wait):
++            cute.arch.griddepcontrol_launch_dependents()
+ 
+         if cutlass.const_expr(  # noqa: SIM102
+             self.include_shared_expert and not self.load_shared_expert_before_pdl
+@@ -676,7 +682,7 @@ class _QuadFinalizePublishDeviceKernel:
+                 stage,
+             )
+         cute.arch.barrier()
+-        if cutlass.const_expr(self.enable_pdl):
++        if cutlass.const_expr(self.enable_pdl and not self.trigger_after_wait):
+             cute.arch.griddepcontrol_launch_dependents()
+ 
+ 
+@@ -840,6 +846,8 @@ class _LamportMHCDeviceKernel:
+     and normalized output are unused. With `reduced_input` (BT), the mailbox
+     holds each token's reduced sum, `[generation][token]`, from
+     `_OwnerReduceMulticastDeviceKernel`, which also advanced the generation.
++    `trigger_at` is where dependents may launch: "end" (after the mHC post),
++    "poll" (once the poll has seen every rank) or "start".
+     """
+ 
+     def __init__(
+@@ -856,7 +864,10 @@ class _LamportMHCDeviceKernel:
+         quantize: bool = False,
+         residual_only: bool = False,
+         reduced_input: bool = False,
++        trigger_at: str = "end",
+     ) -> None:
++        if trigger_at not in ("end", "poll", "start"):
++            raise ValueError("trigger_at must be 'end', 'poll' or 'start'")
+         if rank_lanes not in (1, 2, 4, 8):
+             raise ValueError("rank_lanes must be 1, 2, 4, or 8")
+         if reduced_input and rank_lanes != 1:
+@@ -894,6 +905,7 @@ class _LamportMHCDeviceKernel:
+         self.rank_lanes = rank_lanes
+         self.threads = threads
+         self.enable_pdl = enable_pdl
++        self.trigger_at = trigger_at
+         self.fragments = hidden // VEC_BF16
+         self.scale_cols = hidden // MXFP8_BLOCK
+         self.groups_per_cta = threads // rank_lanes
+@@ -979,6 +991,10 @@ class _LamportMHCDeviceKernel:
+         rank_lane = tidx % self.rank_lanes
+         group = tidx // self.rank_lanes
+         base_fragment = cluster_rank * self.groups_per_cta + group
++        # Dependents only start their prologues: their griddepcontrol.wait still
++        # waits for this whole grid, and they launch once every CTA of it runs.
++        if cutlass.const_expr(self.enable_pdl and self.trigger_at == "start"):
++            cute.arch.griddepcontrol_launch_dependents()
+ 
+         prenorm_fragments = cute.make_rmem_tensor(
+             cute.make_layout(
+@@ -1085,6 +1101,10 @@ class _LamportMHCDeviceKernel:
+                         dirty = dirty | fragment_has_negative_zero(packed)
+                         for word in cutlass.range_constexpr(4):
+                             lane_packed[wave, word] = packed[word]
++            if cutlass.const_expr(
++                self.enable_pdl and self.trigger_at == "poll" and trip == self.trips - 1
++            ):
++                cute.arch.griddepcontrol_launch_dependents()
+ 
+             lane_sum = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+             lane_sum.fill(Float32(0.0))
+@@ -1142,7 +1162,7 @@ class _LamportMHCDeviceKernel:
+                     (stage_state.iterator + NEXT_STAGE).toint(),
+                     (active_stage + Uint32(1)) % Uint32(LAMPORT_GENERATIONS),
+                 )
+-        if cutlass.const_expr(self.enable_pdl):
++        if cutlass.const_expr(self.enable_pdl and self.trigger_at == "end"):
+             cute.arch.griddepcontrol_launch_dependents()
+ 
+         for trip in cutlass.range_constexpr(self.trips):
+@@ -1317,6 +1337,9 @@ class AllReduceMHC:
+         device: torch.device,
+         quantize_layer_input: bool = False,
+         residual_only: bool = False,
++        plain_trigger: str = "end",
++        quant_trigger: str = "end",
++        finalize_trigger_max_rows: int = 0,
+     ) -> None:
+         group = get_tp_group().device_group
+         self.hidden_size = hidden = hidden_size
+@@ -1325,6 +1348,9 @@ class AllReduceMHC:
+         self.top_k = top_k
+         self.quantize_layer_input = quantize_layer_input
+         self.residual_only = residual_only
++        # LL finalize-publishes of up to this many rows trigger their consumer
++        # right after their wait (0: none).
++        self.finalize_trigger_max_rows = finalize_trigger_max_rows
+         tp = dist.get_world_size(group)
+         rank = dist.get_rank(group)
+         device = torch.device(device)
+@@ -1372,39 +1398,46 @@ class AllReduceMHC:
+                 Int32(capacity),
+                 current_cu_stream(),
+             )
+-            self._finalize_publish = cute.compile(
+-                _QuadFinalizePublishDeviceKernel(
+-                    hidden=hidden,
+-                    top_k=top_k,
+-                    tp=tp,
+-                    rank=rank,
+-                    capacity_m=capacity,
+-                    threads=128,
+-                    # DSV4.1's router folds the scale into the weights.
+-                    routed_scaling_factor=1.0,
+-                    include_shared_expert=True,
+-                    load_shared_expert_before_pdl=False,
+-                    enable_pdl=True,
+-                    prefetch_group=top_k,
+-                    fp32_weights=True,
+-                    unicast_peers=self._use_unicast,
+-                ),
+-                make_fake_dynamic_compact_tensor(
+-                    BFloat16, alignment=16, divisibility=hidden
+-                ),
+-                make_fake_dynamic_compact_tensor(
+-                    Float32, alignment=4, divisibility=top_k
+-                ),
+-                make_fake_dynamic_compact_tensor(
+-                    Int32, alignment=4, divisibility=top_k
+-                ),
+-                make_fake_dynamic_compact_tensor(
+-                    BFloat16, alignment=16, divisibility=hidden
+-                ),
+-                make_fake_compact_tensor(Int32, (2,), assumed_align=4),
+-                Int64(0),
+-                Int32(capacity),
+-                current_cu_stream(),
++            def compile_finalize_publish(trigger_after_wait: bool):
++                return cute.compile(
++                    _QuadFinalizePublishDeviceKernel(
++                        hidden=hidden,
++                        top_k=top_k,
++                        tp=tp,
++                        rank=rank,
++                        capacity_m=capacity,
++                        threads=128,
++                        # DSV4.1's router folds the scale into the weights.
++                        routed_scaling_factor=1.0,
++                        include_shared_expert=True,
++                        load_shared_expert_before_pdl=False,
++                        enable_pdl=True,
++                        prefetch_group=top_k,
++                        fp32_weights=True,
++                        unicast_peers=self._use_unicast,
++                        trigger_after_wait=trigger_after_wait,
++                    ),
++                    make_fake_dynamic_compact_tensor(
++                        BFloat16, alignment=16, divisibility=hidden
++                    ),
++                    make_fake_dynamic_compact_tensor(
++                        Float32, alignment=4, divisibility=top_k
++                    ),
++                    make_fake_dynamic_compact_tensor(
++                        Int32, alignment=4, divisibility=top_k
++                    ),
++                    make_fake_dynamic_compact_tensor(
++                        BFloat16, alignment=16, divisibility=hidden
++                    ),
++                    make_fake_compact_tensor(Int32, (2,), assumed_align=4),
++                    Int64(0),
++                    Int32(capacity),
++                    current_cu_stream(),
++                )
++
++            self._finalize_publish = compile_finalize_publish(False)
++            self._finalize_publish_early = (
++                compile_finalize_publish(True) if finalize_trigger_max_rows else None
+             )
+             # BT, for instances that can take BT_MIN_ROWS rows; a smaller one
+             # (thresholds above its capacity) builds none of its kernels or
+@@ -1438,7 +1471,10 @@ class AllReduceMHC:
+             self._no_quant_args = (no_quant_cute, no_quant_cute)
+ 
+             def compile_collective(
+-                quantize: bool, residual_only: bool, reduced_input: bool
++                quantize: bool,
++                residual_only: bool,
++                reduced_input: bool,
++                trigger_at: str = "end",
+             ):
+                 if quantize:
+                     quant_fakes = (
+@@ -1466,6 +1502,7 @@ class AllReduceMHC:
+                         quantize=quantize,
+                         residual_only=residual_only,
+                         reduced_input=reduced_input,
++                        trigger_at=trigger_at,
+                     ),
+                     make_fake_compact_tensor(
+                         BFloat16,
+@@ -1507,9 +1544,13 @@ class AllReduceMHC:
+             # layer input) and "residual" (residual streams only).
+             self._consumers: dict[tuple[bool, str], Any] = {}
+             for bt in (False, True) if bt_enabled else (False,):
+-                self._consumers[bt, "plain"] = compile_collective(False, False, bt)
++                self._consumers[bt, "plain"] = compile_collective(
++                    False, False, bt, "end" if bt else plain_trigger
++                )
+                 if quantize_layer_input:
+-                    self._consumers[bt, "quant"] = compile_collective(True, False, bt)
++                    self._consumers[bt, "quant"] = compile_collective(
++                        True, False, bt, "end" if bt else quant_trigger
++                    )
+                 if residual_only:
+                     self._consumers[bt, "residual"] = compile_collective(
+                         False, True, bt
+@@ -1743,7 +1784,14 @@ class AllReduceMHC:
+             raise ValueError("expanded_idx_to_permuted_idx must be int32 [M, top_k]")
+         bt = m >= self.bt_min_finalize_rows
+         consumer = self._consumer(residual, pre, norm_weight, m, mxfp8_out, bt)
+-        (self._bt_finalize_publish if bt else self._finalize_publish)(
++        if bt:
++            finalize_publish = self._bt_finalize_publish
++        elif m <= self.finalize_trigger_max_rows:
++            assert self._finalize_publish_early is not None
++            finalize_publish = self._finalize_publish_early
++        else:
++            finalize_publish = self._finalize_publish
++        finalize_publish(
+             to_cute_dynamic(gemm2_permuted.flatten(), 16, divisibility=hidden),
+             to_cute_dynamic(expert_weights.flatten(), 4, divisibility=top_k),
+             to_cute_dynamic(
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/decode_topk_cute.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/decode_topk_cute.py
+index 171ca05..d1910b6 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/decode_topk_cute.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/decode_topk_cute.py
+@@ -64,7 +64,7 @@ them; histogram contributions are complete before they are read; and CTA 0
+ waits until every peer is done with its shared memory before it exits. The
+ kernel waits on its predecessor grid before reading inputs and lets its
+ dependents launch once its chunk is in shared memory (programmatic dependent
+-launch).
++launch); launched without PDL, it starts once its predecessor has finished.
+ """
+ 
+ from functools import cache
+@@ -389,11 +389,12 @@ class DecodeTopK:
+     threads, else 512); `vector_count`: 16-byte vectors a thread stages (8,
+     or 16 at 8 or 16 CTAs: the first 8 also stay in registers), so a row
+     holds at most `cluster * threads * vector_count` vectors;
+-    `block_mode`: elements are 8-logit block maxima.
++    `block_mode`: elements are 8-logit block maxima; `pdl`: launched as a
++    programmatic dependent of the stream's previous kernel.
+     """
+ 
+     def __init__(
+-        self, k: int, cluster: int, vector_count: int, block_mode: bool
++        self, k: int, cluster: int, vector_count: int, block_mode: bool, pdl: bool
+     ) -> None:
+         assert k in TOP_KS and cluster in (4, 8, 16)
+         assert vector_count in vector_choices(cluster)
+@@ -402,6 +403,7 @@ class DecodeTopK:
+         self.threads = threads_for(cluster)
+         self.warps = self.threads // 32
+         self.block_mode = block_mode
++        self.pdl = pdl
+         self.per_vector = 1 if block_mode else 8  # elements a 16-byte vector holds
+         self.vector_count = vector_count
+         self.vectors = self.threads * vector_count  # a CTA's vectors
+@@ -441,7 +443,7 @@ class DecodeTopK:
+             block=[self.threads, 1, 1],
+             cluster=[self.cluster, 1, 1],
+             stream=stream,
+-            use_pdl=True,
++            use_pdl=self.pdl,
+         )
+ 
+     @cute.jit
+@@ -1183,13 +1185,18 @@ def _fake(dtype: type[cutlass.Numeric], align: int):
+ 
+ @cache
+ def _kernel(
+-    device_index: int, k: int, cluster: int, vector_count: int, block_mode: bool
++    device_index: int,
++    k: int,
++    cluster: int,
++    vector_count: int,
++    block_mode: bool,
++    pdl: bool,
+ ):
+     """`DecodeTopK` compiled for a device, k, cluster size, staged vectors
+-    a thread and mode."""
++    a thread, mode and launch."""
+     with torch.accelerator.device_index(device_index):
+         return cute.compile(
+-            DecodeTopK(k, cluster, vector_count, block_mode),
++            DecodeTopK(k, cluster, vector_count, block_mode, pdl),
+             _fake(Uint32, 16),
+             _fake(Int32, 4),
+             _fake(Int32, 4),
+@@ -1243,10 +1250,12 @@ def cluster_for(rows: int, width: int, device_index: int) -> int:
+     return 4
+ 
+ 
+-def precompile(device_index: int, width: int, k: int, block_mode: bool) -> None:
++def precompile(
++    device_index: int, width: int, k: int, block_mode: bool, pdl: bool
++) -> None:
+     """Compile the `DecodeTopK` variants `decode_topk` launches on rows of
+-    `width` logits for `k` and `block_mode`, at any row count, and read
+-    the cluster occupancy it plans with, before graph capture."""
++    `width` logits for `k`, `block_mode` and `pdl`, at any row count,
++    and read the cluster occupancy it plans with, before graph capture."""
+     if k not in TOP_KS:
+         return
+     if vectors_for(width, 8) is not None:
+@@ -1259,7 +1268,7 @@ def precompile(device_index: int, width: int, k: int, block_mode: bool) -> None:
+     for cluster in clusters:
+         vector_count = vectors_for(width, cluster)
+         assert vector_count is not None
+-        _kernel(device_index, k, cluster, vector_count, block_mode)
++        _kernel(device_index, k, cluster, vector_count, block_mode, pdl)
+ 
+ 
+ def supports_decode_topk(
+@@ -1293,6 +1302,8 @@ def decode_topk(
+     out: torch.Tensor,
+     block_mode: bool,
+     fallback: bool = False,
++    pdl: bool = True,
++    max_rows: int | None = None,
+ ) -> None:
+     """Launch `DecodeTopK` on the current stream.
+ 
+@@ -1305,6 +1316,10 @@ def decode_topk(
+         block_mode: Select 8-token blocks (the candidate source) instead of
+             tokens.
+         fallback: Force the direct path (tests).
++        pdl: Launch as a programmatic dependent of the stream's previous
++            kernel; False starts only once that kernel has finished.
++        max_rows: Launch at most this many rows at a time, one launch after
++            another, each with the cluster size one launch of every row takes.
+ 
+     """
+     rows, width = logits.shape
+@@ -1318,14 +1333,17 @@ def decode_topk(
+     )
+     cluster = cluster_for(rows, width, logits.device.index)
+     vector_count = vectors_for(width, cluster)
+-    _kernel(logits.device.index, k, cluster, vector_count, block_mode)(
+-        _pointer(Uint32, logits, 16),
+-        _pointer(Int32, lengths, 4),
+-        _pointer(Int32, out, 4),
+-        Int32(rows),
+-        Int64(logits.stride(0) * 2),
+-        Int32(width),
+-        Int32(out.stride(0)),
+-        Int32(1 if fallback else 0),
+-        current_cu_stream(),
+-    )
++    kernel = _kernel(logits.device.index, k, cluster, vector_count, block_mode, pdl)
++    step = max_rows or rows
++    for first in range(0, rows, step):
++        kernel(
++            _pointer(Uint32, logits[first:], 16),
++            _pointer(Int32, lengths[first:], 4),
++            _pointer(Int32, out[first:], 4),
++            Int32(min(step, rows - first)),
++            Int64(logits.stride(0) * 2),
++            Int32(width),
++            Int32(out.stride(0)),
++            Int32(1 if fallback else 0),
++            current_cu_stream(),
++        )
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py
+index a963ca4..96458c6 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/indexer.py
+@@ -30,13 +30,19 @@ the current stream would otherwise wait for them. `finish_decode_rows`
+ scores, selects and gathers once they are ready.
+ 
+ `CandidateOverlap` moves the candidate consumers' candidate expansion and
+-sparse MQA-logits schedule onto a side stream.
++sparse MQA-logits schedule onto a side stream, and in a replicated step also
++the candidate source's selection of the candidate blocks, which only the
++consumers read; that selection starts once the token top-k has finished.
++`consume_decode_rows` selects and remaps a candidate consumer's top-k of a
++pure-decode step in one kernel (`sparse_topk_small`).
+ 
+ The row-sharded path issues TP collectives, so its gates read only host state
+ that every TP rank shares: the step's row and request counts.
+ """
+ 
++from collections.abc import Callable
+ from dataclasses import dataclass
++from functools import partial
+ from typing import TYPE_CHECKING
+ 
+ import torch
+@@ -63,6 +69,7 @@ from vllm.models.deepseek_v41.common.ops import fused_indexer_q_rope_quant
+ from vllm.triton_utils import triton
+ from vllm.utils.deep_gemm import (
+     fp8_fp4_paged_mqa_logits,
++    fp8_fp4_paged_sparse_mqa_logits,
+     get_paged_mqa_logits_metadata,
+     get_paged_sparse_mqa_logits_metadata,
+     mqa_logits_mx_inputs,
+@@ -82,6 +89,7 @@ from .candidate_topk import (
+     supports_cooperative_candidates,
+ )
+ from .decode_topk_cute import decode_topk, supports_decode_topk
++from .sparse_topk_small import sparse_topk_small, supports_sparse_topk_small
+ 
+ if TYPE_CHECKING:
+     from ...ops.cute_dsl import LamportAllGather
+@@ -90,6 +98,10 @@ if TYPE_CHECKING:
+ # single request's slices save less than the all-gathers cost.
+ ROW_SHARD_MIN_ROWS = 12
+ 
++# Rows per launch of the deferred candidate-block selection. Small, because each
++# CTA holds an SM beside the attention that the token top-k launched early.
++DEFERRED_BLOCKS_MAX_ROWS = 2
++
+ 
+ def row_shard_rows(num_rows: int, num_requests: int, world_size: int) -> int | None:
+     """Rows each rank's slice spans in a pure-decode step, or None when the
+@@ -190,6 +202,12 @@ class DecodeRowsPlan:
+     fast_candidates: bool
+     # DeepGEMM's paged MQA-logits schedule of rows ``[start, end)``.
+     schedule: torch.Tensor
++    # Set by the step when ``CandidateOverlap.fork`` takes the candidate-block
++    # selection: ``_decode_rows`` then leaves it in ``blocks``, with the
++    # tensors it reads in ``block_reads``, instead of running it.
++    defer_blocks: bool = False
++    blocks: Callable[[], None] | None = None
++    block_reads: tuple[torch.Tensor, ...] = ()
+ 
+ 
+ def decode_rows(
+@@ -352,7 +370,20 @@ def _decode_rows(
+     if _selects_from_bf16(op, raw, plan.fast_candidates):
+         # Straight from the BF16 logits: no upcast.
+         if op.candidate_blocks is not None:
+-            decode_topk(raw, row_ends, op.candidate_blocks[start:end], block_mode=True)
++            blocks = op.candidate_blocks[start:end]
++            if plan.defer_blocks and plan.shard is None:
++                plan.blocks = partial(
++                    decode_topk,
++                    raw,
++                    row_ends,
++                    blocks,
++                    True,
++                    pdl=False,
++                    max_rows=DEFERRED_BLOCKS_MAX_ROWS,
++                )
++                plan.block_reads = (raw, row_ends)
++            else:
++                decode_topk(raw, row_ends, blocks, block_mode=True)
+         decode_topk(raw, row_ends, topk_rows, block_mode=False)
+         return
+     logits = as_fp32_logits(raw, row_ends)
+@@ -442,6 +473,66 @@ def decode_schedule(
+     )
+ 
+ 
++def _indexer_metadata(
++    op: SparseMQAIndexer,
++) -> DeepseekV41SparseIndexerMetadata | None:
++    attn_metadata = get_forward_context().attn_metadata
++    metadata = (
++        attn_metadata.get(op.k_cache.prefix)
++        if isinstance(attn_metadata, dict)
++        else None
++    )
++    if isinstance(metadata, DeepseekV41SparseIndexerMetadata):
++        return metadata
++    return None
++
++
++def consume_decode_rows(
++    op: SparseMQAIndexer,
++    q_quant: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
++    weights: torch.Tensor,
++) -> bool:
++    """The decode branch of `SparseMQAIndexer.forward` for a pure-decode
++    step whose top-k rows the caller has reset, with `sparse_topk_small` in
++    place of DeepSelect and the remap; False, having issued nothing, for any
++    other step."""
++    metadata = _indexer_metadata(op)
++    if metadata is None or metadata.num_prefills > 0 or metadata.sparse_decode is None:
++        return False
++    rows = metadata.sparse_decode
++    num_rows = rows.row_ke.shape[0]
++    sparse_block_kv = metadata.sparse_block_kv
++    num_sparse = rows.sparse_indices.shape[1]
++    if not num_rows or not supports_sparse_topk_small(
++        num_sparse * sparse_block_kv, op.topk_tokens, sparse_block_kv
++    ):
++        return False
++    assert isinstance(q_quant, tuple)
++    if rows.kernel_metadata is None:
++        rows.kernel_metadata = decode_schedule(op, rows, sparse_block_kv)
++    q_values, q_scale = q_quant
++    logits = fp8_fp4_paged_sparse_mqa_logits(
++        (
++            q_values[:num_rows].view(torch.int8).unsqueeze(1),
++            q_scale[:num_rows].unsqueeze(1),
++        ),
++        kv_cache_as_quant_view(op.k_cache.kv_cache, op.head_dim, use_fp4_cache=True),
++        weights[:num_rows],
++        rows.kernel_metadata,
++        num_sparse,
++        sparse_block_kv,
++    )
++    # Paged decode rows start at 0 (``row_ks``): the remap is the table's.
++    sparse_topk_small(
++        logits,
++        rows.end,
++        rows.sparse_indices,
++        sparse_block_kv,
++        op.topk_indices_buffer[:num_rows, : op.topk_tokens],
++    )
++    return True
++
++
+ class CandidateOverlap:
+     """The candidate consumers' expansion and schedule on a side stream.
+ 
+@@ -456,7 +547,10 @@ class CandidateOverlap:
+     The side stream issues no collectives. The fork waits on the main stream,
+     so a step's writes to the builder's `sparse_indices` / `end` cannot
+     overtake the previous step's reads, and the schedule allocated on
+-    `stream` is recorded as used by the main stream.
++    `stream` is recorded as used by the main stream. A fork may also take
++    the selection that writes the candidates (`DecodeRowsPlan.blocks`),
++    which then runs first on `stream`: only the expansion and the consumers'
++    own scoring read the candidates, the latter after their join.
+ 
+     DeepGEMM's schedule kernel keeps a per-stream workspace that it creates on
+     first use and refuses to create during a capture, so `warm` runs the
+@@ -472,13 +566,8 @@ class CandidateOverlap:
+         self._forked = False
+ 
+     def _decode_rows(self) -> tuple[SparseMQARowsMetadata, int] | None:
+-        attn_metadata = get_forward_context().attn_metadata
+-        metadata = (
+-            attn_metadata.get(self.consumer.k_cache.prefix)
+-            if isinstance(attn_metadata, dict)
+-            else None
+-        )
+-        if not isinstance(metadata, DeepseekV41SparseIndexerMetadata):
++        metadata = _indexer_metadata(self.consumer)
++        if metadata is None:
+             return None
+         rows = metadata.sparse_decode
+         if rows is None or not rows.row_ke.numel():
+@@ -497,23 +586,38 @@ class CandidateOverlap:
+         main.wait_stream(self.stream)
+         self.warmed = True
+ 
+-    def fork(self) -> None:
+-        """Start the expansion; the candidate source calls this right after
+-        its indexer has written the candidates."""
++    def can_fork(self) -> bool:
++        """Whether `fork` would start the expansion on `stream` now."""
++        found = self._decode_rows() if self.warmed else None
++        return found is not None and found[0].kernel_metadata is None
++
++    def fork(
++        self,
++        select: Callable[[], None] | None = None,
++        reads: tuple[torch.Tensor, ...] = (),
++    ) -> None:
++        """Start the expansion on `stream`, after the candidate source's
++        indexer. With `select` (only once `can_fork` holds), run it first on
++        `stream`: it writes the candidates and reads `reads`."""
+         found = self._decode_rows()
+         if found is None or found[0].kernel_metadata is not None:
++            assert select is None
+             return
+         rows, sparse_block_kv = found
+         main = torch.cuda.current_stream()
+         self.stream.wait_stream(main)
+         try:
+             with torch.cuda.stream(self.stream):
++                if select is not None:
++                    select()
+                 schedule = decode_schedule(self.consumer, rows, sparse_block_kv)
+                 self.done.record()
+         except BaseException:
+             # Rejoin so that a capture reports this error, not unjoined work.
+             main.wait_stream(self.stream)
+             raise
++        for tensor in reads:
++            tensor.record_stream(self.stream)
+         schedule.record_stream(main)
+         rows.kernel_metadata = schedule
+         self._forked = True
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla.py
+index ec10945..3f23415 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla.py
+@@ -21,6 +21,13 @@ Batches whose clusters fit the GPU at once (at width 640, up to 8 requests with
+ DSpark on a GB300) run the CuTe DSL kernel of `sparse_mla_cute` instead of
+ TRTLLM-gen: it spreads a token's columns over one CTA per 128 instead of at most
+ 3.
++
++Where that kernel runs, a compressed run's first layer, which would build the
++run's table on the current stream, attends on the table's inputs
++(`sparse_mla_cute.LocalIndices`); every table the run's later layers look up
++is built on the side stream, and those layers wait for the build's event. A
++layer whose table an earlier layer built prefetches the table's KV rows into L2
++on a side stream at its start (`SparseMlaPrefetch`).
+ """
+ 
+ import inspect
+@@ -37,11 +44,18 @@ from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
+ from ...flashinfer_sparse import (
+     DeepseekV4FlashInferMLAAttention,
+     get_flashinfer_dsv4_workspace,
++    packed_block_span,
+ )
+ from .sparse_mla_cute import (
+     SWA_COLUMNS,
++    LocalIndices,
++    QRope,
+     sparse_mla_decode,
++    sparse_mla_decode_local,
++    sparse_mla_prefetch,
++    supports_local_indices,
+     supports_sparse_mla_cute,
++    supports_sparse_mla_prefetch,
+ )
+ 
+ logger = init_logger(__name__)
+@@ -249,6 +263,40 @@ class SparseIndexTables:
+         assert compressed_kv_cache is not None
+         return compressed_kv_cache, swa_metadata.seq_lens[:num_reqs], *table
+ 
++    def fork_all(
++        self,
++        attn: DeepseekV4FlashInferMLAAttention,
++        kv_cache: torch.Tensor,
++        swa_metadata: "DeepseekSparseSWAMetadata",
++        attn_metadata: DeepseekV4FlashMLAMetadata,
++    ) -> None:
++        """The builds of `lookup`'s fork for a layer that builds no table of
++        its own (`SparseMlaDecode` on local indices): its own group's too,
++        when a later layer of the run looks it up."""
++        self._fork(
++            attn,
++            self.keys[attn],
++            kv_cache,
++            swa_metadata,
++            attn_metadata,
++            False,
++            with_own_group=True,
++        )
++
++    def peek(
++        self,
++        attn: DeepseekV4FlashInferMLAAttention,
++        swa_metadata: "DeepseekSparseSWAMetadata",
++    ) -> tuple[SparseIndexTable, torch.cuda.Event | None] | None:
++        """`attn`'s table of this step when an earlier lookup (or
++        `fork_all`) built or forked it, with the event of a side-stream build
++        not joined yet; None when `lookup` would build it."""
++        key = (id(swa_metadata), self.keys[attn])
++        table = self._tables.get(key)
++        if table is None:
++            return None
++        return table, self._pending.get(key)
++
+     def join(self) -> None:
+         """Make the current stream wait for every build since the last join."""
+         if self._forked:
+@@ -279,17 +327,19 @@ class SparseIndexTables:
+         swa_metadata: "DeepseekSparseSWAMetadata",
+         attn_metadata: DeepseekV4FlashMLAMetadata | None,
+         swa_only: bool,
++        with_own_group: bool = False,
+     ) -> None:
+-        """Build, on `stream`, the tables of the other KV-cache groups whose
+-        later layers of the run look `key` up: for each group, the build its
+-        first such layer would run on a miss. The key fixes the compressed
+-        cache and its metadata, so these are `attn`'s."""
++        """Build, on `stream`, the tables of the other KV-cache groups (and
++        `with_own_group`, of `attn`'s too) whose later layers of the run
++        look `key` up: for each group, the build its first such layer would
++        run on a miss. The key fixes the compressed cache and its metadata, so
++        these are `attn`'s."""
+         by_layer = get_forward_context().attn_metadata
+         assert isinstance(by_layer, dict)
+         builds: list[
+             tuple[DeepseekV4FlashInferMLAAttention, DeepseekSparseSWAMetadata]
+         ] = []
+-        seen = {id(swa_metadata)}
++        seen: set[int] = set() if with_own_group else {id(swa_metadata)}
+         for follower in self.followers[attn]:
+             metadata = cast(
+                 "DeepseekSparseSWAMetadata | None",
+@@ -326,6 +376,69 @@ class SparseIndexTables:
+             raise
+ 
+ 
++class SparseMlaPrefetch:
++    """Prefetches into L2, on a side stream at a layer's start, what the
++    layer's CuTe sparse-MLA kernel reads first (`sparse_mla_prefetch`), for
++    layers whose sparse-index table an earlier layer of the step built. An MoE
++    layer's expert weights have streamed through L2 since those rows were last
++    read, so the attention's index loads and KV gather would otherwise miss.
++
++    The kernel writes nothing; `join` joins the stream at the end of the step.
++    """
++
++    def __init__(self, tables: SparseIndexTables) -> None:
++        self.tables = tables
++        self.stream = torch.cuda.Stream()
++        self._forked = False
++
++    def issue(
++        self, attn: DeepseekV4FlashInferMLAAttention, q_scale: torch.Tensor | None
++    ) -> None:
++        """Prefetch `attn`'s rows of this step if its table is built and the
++        CuTe kernel would take it; `q_scale`: the `QRope.scale_inv` the
++        attention reads, or None."""
++        by_layer = get_forward_context().attn_metadata
++        assert isinstance(by_layer, dict)
++        swa_metadata = cast(
++            "DeepseekSparseSWAMetadata", by_layer[attn.swa_cache_layer.prefix]
++        )
++        if (
++            swa_metadata.num_decode_tokens == 0
++            or attn.window_size != SWA_COLUMNS
++            or swa_metadata.decode_swa_width != SWA_COLUMNS
++        ):
++            return
++        found = self.tables.peek(attn, swa_metadata)
++        if found is None:
++            return
++        (indices, lens), event = found
++        tokens = swa_metadata.num_decode_tokens
++        indices, lens = indices[:tokens], lens[:tokens]
++        swa_k_cache = attn.swa_cache_layer.kv_cache
++        compressed = (
++            swa_k_cache if attn.compress_ratio == 0 else attn._compressed_kv_cache()
++        )
++        if not supports_sparse_mla_prefetch(swa_k_cache, compressed, indices, lens):
++            return
++        self.stream.wait_stream(torch.cuda.current_stream())
++        if event is not None:
++            self.stream.wait_event(event)
++        self._forked = True
++        with torch.cuda.stream(self.stream):
++            sparse_mla_prefetch(
++                swa_k_cache, compressed, indices, lens, attn.attn_sink, q_scale
++            )
++        indices.record_stream(self.stream)
++        lens.record_stream(self.stream)
++
++    def join(self) -> None:
++        """Make the current stream wait for the prefetches since the last
++        join."""
++        if self._forked:
++            torch.cuda.current_stream().wait_stream(self.stream)
++            self._forked = False
++
++
+ class SparseMlaDecode:
+     """`forward_mqa` of a pure-decode step on the shared tables and the
+     persistent KV counters."""
+@@ -335,9 +448,16 @@ class SparseMlaDecode:
+         self.kv_counters = kv_counter_buffer(max_rows)
+ 
+     def run(
+-        self, attn: DeepseekV4FlashInferMLAAttention, q: torch.Tensor, out: torch.Tensor
+-    ) -> None:
+-        """Write `attn`'s sparse MLA of `q` into `out`."""
++        self,
++        attn: DeepseekV4FlashInferMLAAttention,
++        q: torch.Tensor,
++        out: torch.Tensor,
++        q_rope: QRope | None = None,
++    ) -> bool:
++        """Write `attn`'s sparse MLA of `q` into `out`. With `q_rope`,
++        `q` is `wq_b`'s BF16 output, which only the CuTe kernel takes (it
++        ropes and quantizes the query as it loads it): returns False, without
++        launching the attention, where that kernel does not run."""
+         assert attn.kv_cache_torch_dtype in (torch.bfloat16, torch.float8_e4m3fn)
+         by_layer = get_forward_context().attn_metadata
+         assert isinstance(by_layer, dict)
+@@ -354,8 +474,14 @@ class SparseMlaDecode:
+         num_decodes = swa_metadata.num_decodes
+         num_tokens = swa_metadata.num_decode_tokens
+         if num_tokens == 0:
+-            return
++            return True
+         swa_only = attn.compress_ratio == 0
++        if (
++            not swa_only
++            and attn_metadata is not None
++            and self._run_local(attn, q, out, q_rope, swa_metadata, attn_metadata)
++        ):
++            return True
+         swa_k_cache = attn.swa_cache_layer.kv_cache
+         compressed_kv_cache, seq_lens, sparse_indices, sparse_topk_lens = (
+             self.tables.lookup(
+@@ -374,11 +500,13 @@ class SparseMlaDecode:
+         bmm1_scale: float | torch.Tensor = attn.scale
+         bmm2_scale: float | torch.Tensor = 1.0
+         if attn.kv_cache_torch_dtype == torch.float8_e4m3fn:
+-            assert query.dtype == torch.float8_e4m3fn
++            assert query.dtype == (
++                torch.float8_e4m3fn if q_rope is None else torch.bfloat16
++            )
+             bmm1_scale = attn._flashinfer_fp8_bmm1_scale
+             bmm2_scale = attn._flashinfer_fp8_bmm2_scale
+         else:
+-            assert query.dtype == torch.bfloat16
++            assert q_rope is None and query.dtype == torch.bfloat16
+             query = query.contiguous()
+         # TRTLLM-gen requires h_q in {64, 128}: zero-pad the query heads.
+         padded_heads = output.shape[1]
+@@ -421,6 +549,7 @@ class SparseMlaDecode:
+                 bmm1_scale,
+                 bmm2_scale,
+                 attn.attn_sink,
++                q_rope,
+             )
+         ):
+             sparse_mla_decode(
+@@ -433,8 +562,11 @@ class SparseMlaDecode:
+                 cast(float, bmm1_scale),
+                 cast(float, bmm2_scale),
+                 attn.attn_sink,
++                q_rope,
+             )
+-            return
++            return True
++        if q_rope is not None:
++            return False
+         trtllm_decode_sparse_mla_dsv4(
+             query=query,
+             swa_kv_cache=swa_k_cache,
+@@ -451,3 +583,77 @@ class SparseMlaDecode:
+             max_q_len=max_decode_query_len,
+             kv_counters=self.kv_counters,
+         )
++        return True
++
++    def _run_local(
++        self,
++        attn: DeepseekV4FlashInferMLAAttention,
++        q: torch.Tensor,
++        out: torch.Tensor,
++        q_rope: QRope | None,
++        swa_metadata: "DeepseekSparseSWAMetadata",
++        attn_metadata: DeepseekV4FlashMLAMetadata,
++    ) -> bool:
++        """Where `lookup` would build `attn`'s table on the current stream,
++        attend on the table's inputs (the indexer's request-local top-k and the
++        SWA slot ids) without it, and fork the builds of the run's later
++        layers. False, having issued nothing, where the CuTe kernel does not
++        take the step."""
++        if self.tables.peek(attn, swa_metadata) is not None:
++            return False
++        num_tokens = swa_metadata.num_decode_tokens
++        topk = attn.topk_indices_buffer
++        if (
++            attn.kv_cache_torch_dtype != torch.float8_e4m3fn
++            or attn.window_size != SWA_COLUMNS
++            or swa_metadata.decode_swa_width != SWA_COLUMNS
++            or topk is None
++            or swa_metadata.decode_swa_indices is None
++            or swa_metadata.token_to_req_indices is None
++            or swa_metadata.is_valid_token is None
++        ):
++            return False
++        kv_cache = attn._compressed_kv_cache()
++        swa_k_cache = attn.swa_cache_layer.kv_cache
++        num_reqs = swa_metadata.num_decodes + swa_metadata.num_prefills
++        # The inputs _build_sparse_index_metadata gives the table build.
++        local = LocalIndices(
++            topk[:num_tokens],
++            swa_metadata.decode_swa_indices.reshape(num_tokens, SWA_COLUMNS),
++            swa_metadata.block_size,
++            packed_block_span(swa_k_cache),
++            swa_metadata.token_to_req_indices,
++            swa_metadata.is_valid_token,
++            attn_metadata.block_table[:num_reqs],
++            attn_metadata.block_size // attn.compress_ratio,
++            packed_block_span(kv_cache),
++        )
++        query = q[:num_tokens]
++        output = out[:num_tokens]
++        bmm1_scale = attn._flashinfer_fp8_bmm1_scale
++        bmm2_scale = attn._flashinfer_fp8_bmm2_scale
++        if not supports_local_indices(
++            query,
++            swa_k_cache,
++            kv_cache,
++            local,
++            output,
++            bmm1_scale,
++            bmm2_scale,
++            attn.attn_sink,
++            q_rope,
++        ):
++            return False
++        self.tables.fork_all(attn, kv_cache, swa_metadata, attn_metadata)
++        sparse_mla_decode_local(
++            query,
++            swa_k_cache,
++            kv_cache,
++            local,
++            output,
++            cast(float, bmm1_scale),
++            cast(float, bmm2_scale),
++            attn.attn_sink,
++            q_rope,
++        )
++        return True
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla_cute.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla_cute.py
+index ed8a30d..7a66083 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla_cute.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_mla_cute.py
+@@ -49,10 +49,28 @@ the receiving CTA's KV tile, whose MMAs are done by then: a cluster barrier
+ after each CTA's second MMA separates the two uses. A last cluster barrier keeps
+ every CTA resident until the bulk copies reading its shared memory are complete.
+ 
+-Synchronization. The kernel reads the sinks (weights) before its grid
+-dependency wait and everything else after it, and lets its dependents launch
+-once its S MMAs are issued (programmatic dependent launch). Masked columns
+-gather zeros and score -inf.
++Synchronization. The kernel issues the loads no earlier kernel of the step
++writes (the sinks and, with `QRope`, the query scale and the token's
++position) before its grid dependency wait and everything else after it, the
++index loads first. It lets its dependents launch once its S MMAs are issued
++(programmatic dependent launch). Masked columns gather zeros and score -inf.
++
++Query RoPE (`QRope`). With `q_rope` the kernel takes `wq_b`'s BF16 output and
++applies the query's GPT-J RoPE (dims 448-511), FP8 scale and E4M3 rounding as
++it loads it, giving the FP8 query bytes of
++`fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert` (without the Q
++norm). The attention then follows `wq_b` directly in the PDL chain.
++
++Local indices (`LocalIndices`). With `local` the kernel takes the inputs of
++`build_flashinfer_mixed_sparse_indices` (SWA slot ids, request-local top-k
++positions), translates them as it loads them and masks as that build's lengths
++do, so it gathers the table's KV rows without the table.
++
++L2 prefetch (`SparseMlaPrefetchCute`). It reads a built sparse-index table
++and prefetches each active column's KV row (and the sinks and the query scale)
++into L2; `sparse_mla.SparseMlaPrefetch` runs it on a side stream at the start
++of each layer whose table an earlier layer built, before the attention gathers
++the same rows.
+ 
+ Scope. Two CTAs fit an SM (about 78 KB of shared memory each), so a launch is
+ one wave only while every token's cluster can be resident: `_max_tokens` allows
+@@ -63,6 +81,7 @@ Larger batches keep TRTLLM-gen, which is faster once the clusters run in waves.
+ 
+ import math
+ from functools import cache
++from typing import NamedTuple
+ 
+ import cuda.bindings.driver as cuda
+ import cutlass
+@@ -95,6 +114,53 @@ CTAS_PER_SM = 2
+ # N = 16; bit 15 makes A MN-major (V^T read from the K-major KV tile).
+ IDESC_QK = (1 << 4) | ((HEADS >> 3) << 17) | ((ROWS >> 4) << 24)
+ IDESC_PV = IDESC_QK | (1 << 15)
++# The query RoPE's cos || sin rows: 2 x 32 FP32 a position.
++ROPE_ROW_BYTES = 64 * 4
++# The local top-k columns: four a thread, counted as the table build counts them.
++LOCAL_TOPK = 4 * THREADS
++# The E4M3 range the CUDA kernel clamps to before its saturating conversion
++# (+-448 as PTX hexadecimal floats).
++_CLAMP = "max.f32 {r}, {r}, 0fC3E00000;\n\tmin.f32 {r}, {r}, 0f43E00000;\n\t"
++# qa..qd clamped and packed into one word of four E4M3 bytes.
++_CLAMP_PACK = (
++    "".join(_CLAMP.format(r=r) for r in ("qa", "qb", "qc", "qd"))
++    + "cvt.rn.satfinite.e4m3x2.f32 lo, qb, qa;\n\t"
++    "cvt.rn.satfinite.e4m3x2.f32 hi, qd, qc;\n\tmov.b32 $0, {lo, hi};\n\t}"
++)
++
++
++class QRope(NamedTuple):
++    """What `SparseMlaDecodeCute` needs to rope and quantize a BF16 query as
++    it loads it."""
++
++    # [>= tokens] int64 positions of the query's tokens.
++    positions: torch.Tensor
++    # [max_position, 64] FP32: each position's 32 cos, then its 32 sin.
++    cos_sin_cache: torch.Tensor
++    # [1] FP32: the FP8 query's reciprocal scale.
++    scale_inv: torch.Tensor
++
++
++class LocalIndices(NamedTuple):
++    """The sparse set of a step's decode tokens as the inputs of
++    `build_flashinfer_mixed_sparse_indices` (decode tokens, request-local
++    top-k), which `SparseMlaDecodeCute` translates as it loads them."""
++
++    # [tokens, 512] int32 request-local compressed positions, -1 for none.
++    topk: torch.Tensor
++    # [tokens, 128] int32 SWA slot ids (block * block_size + offset), -1 for none.
++    swa: torch.Tensor
++    swa_block_size: int
++    # Rows from one SWA block to the next in the SWA pool (packed pages).
++    swa_block_span: int
++    # [>= tokens] int32 request of each token.
++    token_to_req: torch.Tensor
++    # [>= tokens] bool: the token's compressed columns count.
++    token_valid: torch.Tensor
++    # [requests, blocks] int32 compressed block table.
++    block_table: torch.Tensor
++    block_size: int
++    block_span: int
+ 
+ 
+ def _sdesc(lbo: int, sbo: int) -> int:
+@@ -202,15 +268,201 @@ def ld_global_s32(address: Int64, *, loc=None, ip=None) -> Int32:
+     )
+ 
+ 
++@dsl_user_op
++def ld_global_u8(address: Int64, *, loc=None, ip=None) -> Int32:
++    """A byte from global memory, zero-extended (side-effecting, so it stays
++    after the grid dependency wait)."""
++    return Int32(
++        _asm(
++            T.i32(),
++            [_v(Int64(address), loc, ip)],
++            "ld.global.u8 $0, [$1];",
++            "=r,l",
++            True,
++            loc,
++            ip,
++        )
++    )
++
++
+ @dsl_user_op
+ def ld_global_f32(address: Int64, *, loc=None, ip=None) -> Float32:
+-    """A float from read-only global memory."""
++    """A float from read-only global memory (side-effecting, so it stays where
++    it is issued, before the grid dependency wait, instead of moving to its
++    first use)."""
+     return Float32(
+         _asm(
+             T.f32(),
+             [_v(Int64(address), loc, ip)],
+             "ld.global.nc.f32 $0, [$1];",
+             "=f,l",
++            True,
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def prefetch_l2_row(address: Int64, *, loc=None, ip=None) -> None:
++    """Prefetch the 512-byte KV row at a 16-byte aligned global address into
++    L2."""
++    _asm(
++        None,
++        [_v(Int64(address), loc, ip), _v(Int32(HEAD_DIM), loc, ip)],
++        "cp.async.bulk.prefetch.L2.global [$0], $1;",
++        "l,r",
++        True,
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def prefetch_l2_line(address: Int64, *, loc=None, ip=None) -> None:
++    """Prefetch the cache line of a global address into L2."""
++    _asm(
++        None,
++        [_v(Int64(address), loc, ip)],
++        "prefetch.global.L2 [$0];",
++        "l",
++        True,
++        loc,
++        ip,
++    )
++
++
++@dsl_user_op
++def ld_global_s64(address: Int64, *, loc=None, ip=None) -> Int64:
++    """A 64-bit integer from global memory no kernel of the step writes
++    (side-effecting, so it stays where it is issued, before the grid dependency
++    wait)."""
++    return Int64(
++        _asm(
++            T.i64(),
++            [_v(Int64(address), loc, ip)],
++            "ld.global.b64 $0, [$1];",
++            "=l,l",
++            True,
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def ld_global_v4(address: Int64, *, loc=None, ip=None) -> list:
++    """Four 32-bit words at a 16-byte aligned global address an earlier grid
++    wrote (side-effecting, so they stay after the grid dependency wait)."""
++    result = _asm(
++        llvm.StructType.get_literal([T.i32()] * 4),
++        [_v(Int64(address), loc, ip)],
++        "ld.global.v4.b32 {$0, $1, $2, $3}, [$4];",
++        "=r,=r,=r,=r,l",
++        True,
++        loc,
++        ip,
++    )
++    return [
++        Uint32(llvm.extractvalue(T.i32(), result, [i], loc=loc, ip=ip))
++        for i in range(4)
++    ]
++
++
++@dsl_user_op
++def ld_global_nc_v4_f32(address: Int64, *, loc=None, ip=None) -> list:
++    """Four floats at a 16-byte aligned address of read-only global memory."""
++    result = _asm(
++        llvm.StructType.get_literal([T.f32()] * 4),
++        [_v(Int64(address), loc, ip)],
++        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
++        "=f,=f,=f,=f,l",
++        False,
++        loc,
++        ip,
++    )
++    return [
++        Float32(llvm.extractvalue(T.f32(), result, [i], loc=loc, ip=ip))
++        for i in range(4)
++    ]
++
++
++@dsl_user_op
++def query_e4m3x4(
++    lo: Uint32, hi: Uint32, scale: Float32, *, loc=None, ip=None
++) -> Uint32:
++    """The four BF16 query values of `lo` and `hi` (each word's low half
++    first) times `scale`, clamped to +-448 and rounded to E4M3, the first in
++    the lowest byte: the CUDA kernel's FP8 query store of its dims without
++    RoPE."""
++    return Uint32(
++        _asm(
++            T.i32(),
++            [_v(Uint32(lo), loc, ip), _v(Uint32(hi), loc, ip), _v(scale, loc, ip)],
++            "{\n\t.reg .f32 qa, qb, qc, qd;\n\t.reg .b16 lo, hi;\n\t"
++            "shl.b32 qa, $1, 16;\n\tand.b32 qb, $1, 0xFFFF0000;\n\t"
++            "shl.b32 qc, $2, 16;\n\tand.b32 qd, $2, 0xFFFF0000;\n\t"
++            "mul.rn.f32 qa, qa, $3;\n\tmul.rn.f32 qb, qb, $3;\n\t"
++            "mul.rn.f32 qc, qc, $3;\n\tmul.rn.f32 qd, qd, $3;\n\t" + _CLAMP_PACK,
++            "=r,r,r,f",
++            False,
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def roped_query_e4m3x4(
++    lo: Uint32,
++    hi: Uint32,
++    cos0: Float32,
++    sin0: Float32,
++    cos1: Float32,
++    sin1: Float32,
++    scale: Float32,
++    *,
++    loc=None,
++    ip=None,
++) -> Uint32:
++    """`query_e4m3x4` of two GPT-J RoPE pairs, `lo`'s by (`cos0`,
++    `sin0`) and `hi`'s by (`cos1`, `sin1`), rounded as the CUDA kernel's
++    `even * cos - odd * sin` and `even * sin + odd * cos` in nvcc's FMA
++    contraction: fma(even, cos, -(odd * sin)) and fma(even, sin, odd * cos)."""
++    pair = (
++        "shl.b32 qe, ${w}, 16;\n\tand.b32 qo, ${w}, 0xFFFF0000;\n\t"
++        "mul.rn.f32 qt, qo, ${s};\n\tneg.f32 qt, qt;\n\t"
++        "fma.rn.f32 {e}, qe, ${c}, qt;\n\t"
++        "mul.rn.f32 qt, qo, ${c};\n\tfma.rn.f32 {o}, qe, ${s}, qt;\n\t"
++        "mul.rn.f32 {e}, {e}, $7;\n\tmul.rn.f32 {o}, {o}, $7;\n\t"
++    )
++    return Uint32(
++        _asm(
++            T.i32(),
++            [_v(Uint32(lo), loc, ip), _v(Uint32(hi), loc, ip)]
++            + [_v(v, loc, ip) for v in (cos0, sin0, cos1, sin1, scale)],
++            "{\n\t.reg .f32 qe, qo, qt, qa, qb, qc, qd;\n\t.reg .b16 lo, hi;\n\t"
++            + pair.format(w=1, c=3, s=4, e="qa", o="qb")
++            + pair.format(w=2, c=5, s=6, e="qc", o="qd")
++            + _CLAMP_PACK,
++            "=r,r,r,f,f,f,f,f",
++            False,
++            loc,
++            ip,
++        )
++    )
++
++
++@dsl_user_op
++def select_u32(cond: Int32, a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
++    """`a` where `cond` is nonzero, else `b`."""
++    return Uint32(
++        _asm(
++            T.i32(),
++            [_v(Int32(cond), loc, ip), _v(Uint32(a), loc, ip), _v(Uint32(b), loc, ip)],
++            "{\n\t.reg .pred p;\n\tsetp.ne.b32 p, $1, 0;\n\t"
++            "selp.b32 $0, $2, $3, p;\n\t}",
++            "=r,r,r,r",
+             False,
+             loc,
+             ip,
+@@ -336,12 +588,23 @@ def bulk_copy_to_peer(
+ class SparseMlaDecodeCute:
+     """The sparse-MLA decode (module docstring) of tokens whose sparse sets
+     are at most `chunks` x 128 columns wide; `has_sinks`: add each head's
+-    attention sink to the softmax denominator."""
++    attention sink to the softmax denominator; `q_rope`: the query is BF16,
++    roped and quantized as it loads (`QRope`); `local`: the indices are
++    `LocalIndices`, translated as they load (640 columns)."""
+ 
+-    def __init__(self, chunks: int, has_sinks: bool) -> None:
++    def __init__(
++        self,
++        chunks: int,
++        has_sinks: bool,
++        q_rope: bool,
++        local: bool,
++    ) -> None:
+         assert 1 <= chunks <= MAX_CHUNKS
++        assert not local or chunks == MAX_CHUNKS
+         self.n = chunks
+         self.has_sinks = has_sinks
++        self.q_rope = q_rope
++        self.local = local
+         # Received partial blocks a CTA owns at most (block j -> CTA j % n).
+         self.slots = (4 + chunks - 1) // chunks
+         # Partials go out from the KV tile's upper half, part 4 + j for block j,
+@@ -354,6 +617,9 @@ class SparseMlaDecodeCute:
+         self,
+         q_ptr: Int64,
+         q_stride: Int32,
++        pos_ptr: Int64,
++        rope_ptr: Int64,
++        q_scale_ptr: Int64,
+         swa_ptr: Int64,
+         swa_stride: Int32,
+         comp_ptr: Int64,
+@@ -367,16 +633,33 @@ class SparseMlaDecodeCute:
+         out_stride: Int32,
+         scale_log2: Float32,
+         out_scale: Float32,
++        swa_idx_ptr: Int64,
++        swa_idx_stride: Int32,
++        swa_block: Int32,
++        swa_span: Int32,
++        req_ptr: Int64,
++        valid_ptr: Int64,
++        table_ptr: Int64,
++        table_stride: Int32,
++        comp_block: Int32,
++        comp_span: Int32,
+         tokens: Int32,
+         stream: cuda.CUstream,
+     ):
+         """Launch on `stream`: one cluster of `n` CTAs a token. Pointers
+         are addresses; strides are in elements (bytes for the FP8 query and
+-        pools, BF16 elements for `out`); `scale_log2` is
+-        `bmm1_scale * log2(e)`."""
++        pools, BF16 elements for a `q_rope` query and `out`); `pos_ptr`,
++        `rope_ptr` and `q_scale_ptr` are `QRope`'s, read only with
++        `q_rope`; `scale_log2` is `bmm1_scale * log2(e)`. With
++        `local`, `idx_*` are `LocalIndices.topk`'s, `lens_ptr` is
++        unused, and `swa_idx_ptr` .. `comp_span` are the other
++        `LocalIndices` fields (unused otherwise)."""
+         self.kernel(
+             q_ptr,
+             q_stride,
++            pos_ptr,
++            rope_ptr,
++            q_scale_ptr,
+             swa_ptr,
+             swa_stride,
+             comp_ptr,
+@@ -390,6 +673,16 @@ class SparseMlaDecodeCute:
+             out_stride,
+             scale_log2,
+             out_scale,
++            swa_idx_ptr,
++            swa_idx_stride,
++            swa_block,
++            swa_span,
++            req_ptr,
++            valid_ptr,
++            table_ptr,
++            table_stride,
++            comp_block,
++            comp_span,
+         ).launch(
+             grid=(self.n, tokens, 1),
+             block=(THREADS, 1, 1),
+@@ -403,6 +696,9 @@ class SparseMlaDecodeCute:
+         self,
+         q_ptr: Int64,
+         q_stride: Int32,
++        pos_ptr: Int64,
++        rope_ptr: Int64,
++        q_scale_ptr: Int64,
+         swa_ptr: Int64,
+         swa_stride: Int32,
+         comp_ptr: Int64,
+@@ -416,6 +712,16 @@ class SparseMlaDecodeCute:
+         out_stride: Int32,
+         scale_log2: Float32,
+         out_scale: Float32,
++        swa_idx_ptr: Int64,
++        swa_idx_stride: Int32,
++        swa_block: Int32,
++        swa_span: Int32,
++        req_ptr: Int64,
++        valid_ptr: Int64,
++        table_ptr: Int64,
++        table_stride: Int32,
++        comp_block: Int32,
++        comp_span: Int32,
+     ):
+         n = self.n
+         tid, _, _ = cute.arch.thread_idx()
+@@ -438,6 +744,9 @@ class SparseMlaDecodeCute:
+         s_ml = smem.allocate_tensor(Float32, cute.make_layout((2 * HEADS, n)), 16)
+         mbars = smem.allocate_array(Int64, 3, byte_alignment=8)
+         taddr = smem.allocate_array(Int32, 4, byte_alignment=16)
++        if cutlass.const_expr(self.local):
++            # Each warp's count of the token's valid top-k columns.
++            s_count = smem.allocate_tensor(Int32, cute.make_layout(THREADS // 32), 16)
+         mbar_mma = mbars
+         mbar_ml = mbars + 1
+         mbar_o = mbars + 2
+@@ -446,38 +755,131 @@ class SparseMlaDecodeCute:
+             cute.arch.mbarrier_init(mbar_ml, 1)
+             cute.arch.mbarrier_init(mbar_o, 1)
+             cute.arch.mbarrier_init_fence()
+-        # The sinks are weights: read them before the grid wait.
+-        if tid < HEADS:
+-            sink = neg_inf
+-            if cutlass.const_expr(self.has_sinks):
+-                sink = ld_global_f32(sinks_ptr + Int64(tid * 4)) * Float32(LOG2E)
+-            s_stat[tid, 3] = sink
++        # The sinks are weights: issued now, stored once the gather is issued
++        # (every thread loads one of the 16, same line).
++        sink_raw = Float32(0.0)
++        if cutlass.const_expr(self.has_sinks):
++            sink_raw = ld_global_f32(sinks_ptr + Int64((tid % HEADS) * 4))
+         cute.arch.sync_threads()
+         if cutlass.const_expr(n > 1):
+             # Peers must see these barriers initialized before their st.async.
+             cute.arch.cluster_arrive_relaxed()
++        q_scale = Float32(1.0)
++        if cutlass.const_expr(self.q_rope):
++            # The scale is set at load time, as the sinks; the positions are a
++            # step input, written before the step's graph runs.
++            q_scale = ld_global_f32(q_scale_ptr)
++            position = ld_global_s64(pos_ptr + Int64(token) * 8)
+         # Indices, query and KV all come from earlier kernels.
+         cute.arch.griddepcontrol_wait()
++
++        # This thread's query piece: 16 dims of head q_head in each K block.
++        q_head = tid // 8
++        q_piece = tid % 8
++
++        # 1. This thread's KV row: its address, or 0 when masked. The gather's
++        # chain (index, then KV row) loads first.
++        col = chunk * ROWS + tid
++        if cutlass.const_expr(self.local):
++            # The token's top-k row (this thread's column of chunks 1-4, and
++            # four columns to count), its SWA slot id (chunk 0), its request
++            # and whether its compressed columns count, all independently.
++            topk_row = idx_ptr + Int64(token) * Int64(idx_stride) * 4
++            counted = ld_global_v4(topk_row + Int64(tid * 16))
++            index = ld_global_s32(
++                topk_row
++                + Int64(cutlass.max(cutlass.min(col - ROWS, idx_cols - 1), Int32(0)))
++                * 4
++            )
++            swa_index = ld_global_s32(
++                swa_idx_ptr + (Int64(token) * Int64(swa_idx_stride) + Int64(tid)) * 4
++            )
++            req = ld_global_s32(req_ptr + Int64(token) * 4)
++            token_valid = ld_global_u8(valid_ptr + Int64(token))
++        else:
++            length = ld_global_s32(lens_ptr + Int64(token) * 4)
++            index = ld_global_s32(
++                idx_ptr
++                + (
++                    Int64(token) * Int64(idx_stride)
++                    + Int64(cute.min(col, idx_cols - 1))
++                )
++                * 4
++            )
++        if cutlass.const_expr(self.q_rope):
++            # wq_b's BF16 query (two 16-byte words a K block), then the cos and
++            # sin of the 8 RoPE pairs of this thread's last K block (dims
++            # 448 + 16 (q_piece - 4) on, for q_piece >= 4; the other threads
++            # load a row's first ones and do not use them).
++            q_src = (
++                q_ptr
++                + (
++                    Int64(token) * Int64(q_stride)
++                    + Int64(q_head * HEAD_DIM + q_piece * 16)
++                )
++                * 2
++            )
++            q_words = []
++            for kb in cutlass.range_constexpr(4):
++                for half in cutlass.range_constexpr(2):
++                    q_words += ld_global_v4(q_src + Int64(kb * 256 + half * 16))
++            rope_row = (
++                rope_ptr + position * Int64(ROPE_ROW_BYTES) + Int64((q_piece % 4) * 32)
++            )
++            q_cos = ld_global_nc_v4_f32(rope_row) + ld_global_nc_v4_f32(
++                rope_row + Int64(16)
++            )
++            q_sin = ld_global_nc_v4_f32(rope_row + Int64(128)) + ld_global_nc_v4_f32(
++                rope_row + Int64(144)
++            )
++        # While this warp's loads are in flight.
+         if warp == 0:
+             cute.arch.alloc_tmem(TMEM_COLS, taddr)
+             cute.arch.relinquish_tmem_alloc_permit()
+-
+-        # 1. This thread's KV row: its address, or 0 when masked. The length
+-        # and the index load independently.
+-        col = chunk * ROWS + tid
+-        length = ld_global_s32(lens_ptr + Int64(token) * 4)
+-        index = ld_global_s32(
+-            idx_ptr
+-            + (Int64(token) * Int64(idx_stride) + Int64(cute.min(col, idx_cols - 1)))
+-            * 4
+-        )
+         address = Int64(0)
+-        if (col < length) & (col < idx_cols):  # noqa: SIM102
+-            if index >= 0:
+-                if chunk == 0:
+-                    address = swa_ptr + Int64(index) * Int64(swa_stride)
+-                else:
+-                    address = comp_ptr + Int64(index) * Int64(comp_stride)
++        if cutlass.const_expr(self.local):
++            # build_flashinfer_mixed_sparse_indices' table entry, in its int32
++            # arithmetic: a valid top-k position's block through the request's
++            # block table (issued before the count, which it does not need) ...
++            comp_block_id = Int32(-1)
++            if (chunk > 0) & (index >= 0):
++                comp_block_id = ld_global_s32(
++                    table_ptr
++                    + (Int64(req) * Int64(table_stride) + Int64(index // comp_block))
++                    * 4
++                )
++            # ... and its length: the token's valid top-k columns (none for an
++            # invalid token), the columns below it active.
++            warp_valid = Int32(0)
++            for e in cutlass.range_constexpr(4):
++                ballot = Uint32(
++                    cute.arch.vote_ballot_sync((counted[e] >> Uint32(31)) == Uint32(0))
++                )
++                warp_valid = warp_valid + Int32(cute.arch.popc(ballot))
++            if lane == 0:
++                s_count[warp] = warp_valid
++            cute.arch.sync_threads()
++            count = Int32(0)
++            if token_valid != 0:
++                count = s_count[0] + s_count[1] + s_count[2] + s_count[3]
++            if (chunk == 0) & (swa_index >= 0):
++                swa_block_id = swa_index // swa_block
++                swa_row = swa_block_id * swa_span + (
++                    swa_index - swa_block_id * swa_block
++                )
++                address = swa_ptr + Int64(swa_row) * Int64(swa_stride)
++            if (chunk > 0) & (col - ROWS < count) & (index >= 0) & (comp_block_id >= 0):
++                comp_row = comp_block_id * comp_span + (
++                    index - (index // comp_block) * comp_block
++                )
++                address = comp_ptr + Int64(comp_row) * Int64(comp_stride)
++        else:
++            if (col < length) & (col < idx_cols):  # noqa: SIM102
++                if index >= 0:
++                    if chunk == 0:
++                        address = swa_ptr + Int64(index) * Int64(swa_stride)
++                    else:
++                        address = comp_ptr + Int64(index) * Int64(comp_stride)
+         masked = address == Int64(0)
+         s_addr[tid] = address
+         cute.arch.sync_threads()
+@@ -490,17 +892,16 @@ class SparseMlaDecodeCute:
+         sq_base = sq.toint()
+         sp_base = sp.toint()
+         q_row = q_ptr + Int64(token) * Int64(q_stride)
+-        q_head = tid // 8
+-        q_piece = tid % 8
+         piece = lane % 8
+         for kb in cutlass.range_constexpr(4):
+-            cp_async_16(
+-                sq_base
+-                + kb * Q_BLOCK_BYTES
+-                + q_head * 128
+-                + ((q_piece ^ (q_head % 8)) * 16),
+-                q_row + Int64(q_head * HEAD_DIM + kb * 128 + q_piece * 16),
+-            )
++            if cutlass.const_expr(not self.q_rope):
++                cp_async_16(
++                    sq_base
++                    + kb * Q_BLOCK_BYTES
++                    + q_head * 128
++                    + ((q_piece ^ (q_head % 8)) * 16),
++                    q_row + Int64(q_head * HEAD_DIM + kb * 128 + q_piece * 16),
++                )
+             for i in cutlass.range_constexpr(ROWS // 16):
+                 row = (i * 4 + warp) * 4 + lane // 8
+                 source = s_addr[row]
+@@ -512,6 +913,35 @@ class SparseMlaDecodeCute:
+                 else:
+                     st_shared_zero16(dest)
+             cute.arch.cp_async_commit_group()
++        if cutlass.const_expr(self.q_rope):
++            # The query tile as the FP8 query would fill it, while the KV rows
++            # load; the first K block's fence and barrier below publish it to
++            # the MMAs. RoPE applies to the last K block's pieces 4-7 only.
++            rope_lane = q_piece // 4
++            for kb in cutlass.range_constexpr(4):
++                w = q_words[kb * 8 : kb * 8 + 8]
++                packed = []
++                for j in cutlass.range_constexpr(4):
++                    word = query_e4m3x4(w[2 * j], w[2 * j + 1], q_scale)
++                    if cutlass.const_expr(kb == 3):
++                        roped = roped_query_e4m3x4(
++                            w[2 * j],
++                            w[2 * j + 1],
++                            q_cos[2 * j],
++                            q_sin[2 * j],
++                            q_cos[2 * j + 1],
++                            q_sin[2 * j + 1],
++                            q_scale,
++                        )
++                        word = select_u32(rope_lane, roped, word)
++                    packed.append(word)
++                st_shared_v4(
++                    sq_base
++                    + kb * Q_BLOCK_BYTES
++                    + q_head * 128
++                    + ((q_piece ^ (q_head % 8)) * 16),
++                    *packed,
++                )
+ 
+         # 2. S^T = KV x Q^T, 4 MMAs of K = 32 a K block.
+         tmem = cute.make_tensor(taddr, cute.make_layout(1))[0]
+@@ -540,6 +970,12 @@ class SparseMlaDecodeCute:
+                     _tcgen05.commit(mbar_mma)
+                     with cute.arch.elect_one():
+                         cute.arch.griddepcontrol_launch_dependents()
++        # The sink, which the softmax's barrier publishes to the merge (step 5).
++        if tid < HEADS:
++            sink = neg_inf
++            if cutlass.const_expr(self.has_sinks):
++                sink = sink_raw * Float32(LOG2E)
++            s_stat[tid, 3] = sink
+         cute.arch.mbarrier_wait(mbar_mma, 0)
+         _tcgen05.fence_after_thread_sync()
+ 
+@@ -795,18 +1231,130 @@ class SparseMlaDecodeCute:
+             )
+ 
+ 
++class SparseMlaPrefetchCute:
++    """The L2 prefetch (module docstring) for a table of `chunks` chunks: one
++    CTA of 128 threads a token and chunk, one column a thread, masked as
++    `SparseMlaDecodeCute` masks. It writes nothing."""
++
++    def __init__(self, chunks: int) -> None:
++        assert 1 <= chunks <= MAX_CHUNKS
++        self.n = chunks
++
++    @cute.jit
++    def __call__(
++        self,
++        swa_ptr: Int64,
++        swa_stride: Int32,
++        comp_ptr: Int64,
++        comp_stride: Int32,
++        idx_ptr: Int64,
++        idx_stride: Int32,
++        idx_cols: Int32,
++        lens_ptr: Int64,
++        sinks_ptr: Int64,
++        q_scale_ptr: Int64,
++        tokens: Int32,
++        stream: cuda.CUstream,
++    ):
++        """Launch on `stream` (no programmatic dependency: the table is read
++        after every earlier kernel of the stream finished); `sinks_ptr` and
++        `q_scale_ptr` may be 0."""
++        self.kernel(
++            swa_ptr,
++            swa_stride,
++            comp_ptr,
++            comp_stride,
++            idx_ptr,
++            idx_stride,
++            idx_cols,
++            lens_ptr,
++            sinks_ptr,
++            q_scale_ptr,
++        ).launch(grid=(self.n, tokens, 1), block=(THREADS, 1, 1), stream=stream)
++
++    @cute.kernel
++    def kernel(
++        self,
++        swa_ptr: Int64,
++        swa_stride: Int32,
++        comp_ptr: Int64,
++        comp_stride: Int32,
++        idx_ptr: Int64,
++        idx_stride: Int32,
++        idx_cols: Int32,
++        lens_ptr: Int64,
++        sinks_ptr: Int64,
++        q_scale_ptr: Int64,
++    ):
++        tid, _, _ = cute.arch.thread_idx()
++        chunk, token, _ = cute.arch.block_idx()
++        col = chunk * ROWS + tid
++        length = ld_global_s32(lens_ptr + Int64(token) * 4)
++        index = ld_global_s32(
++            idx_ptr
++            + (Int64(token) * Int64(idx_stride) + Int64(cute.min(col, idx_cols - 1)))
++            * 4
++        )
++        address = Int64(0)
++        if (col < length) & (col < idx_cols):  # noqa: SIM102
++            if index >= 0:
++                if chunk == 0:
++                    address = swa_ptr + Int64(index) * Int64(swa_stride)
++                else:
++                    address = comp_ptr + Int64(index) * Int64(comp_stride)
++        if address != Int64(0):
++            prefetch_l2_row(address)
++        if (chunk == 0) & (token == 0) & (tid == 0):
++            if sinks_ptr != Int64(0):
++                prefetch_l2_line(sinks_ptr)
++            if q_scale_ptr != Int64(0):
++                prefetch_l2_line(q_scale_ptr)
++
++
+ @cache
+-def _kernel(device_index: int, chunks: int, has_sinks: bool):
+-    """`SparseMlaDecodeCute` compiled for a device, chunk count and sinks."""
++def _prefetch_kernel(device_index: int, chunks: int):
++    """`SparseMlaPrefetchCute` compiled for a device and chunk count."""
+     with torch.accelerator.device_index(device_index):
+         return cute.compile(
+-            SparseMlaDecodeCute(chunks, has_sinks),
++            SparseMlaPrefetchCute(chunks),
+             Int64(0),
+             Int32(0),
+             Int64(0),
+             Int32(0),
+             Int64(0),
+             Int32(0),
++            Int32(1),
++            Int64(0),
++            Int64(0),
++            Int64(0),
++            Int32(1),
++            make_fake_stream(),
++        )
++
++
++@cache
++def _kernel(
++    device_index: int,
++    chunks: int,
++    has_sinks: bool,
++    q_rope: bool,
++    local: bool,
++):
++    """`SparseMlaDecodeCute` compiled for a device, chunk count, sinks, query
++    RoPE and local indices (all positional: `cache` keys on the arguments as
++    passed)."""
++    with torch.accelerator.device_index(device_index):
++        return cute.compile(
++            SparseMlaDecodeCute(chunks, has_sinks, q_rope, local),
++            Int64(0),
++            Int32(0),
++            Int64(0),
++            Int64(0),
++            Int64(0),
++            Int64(0),
++            Int32(0),
++            Int64(0),
++            Int32(0),
+             Int64(0),
+             Int32(0),
+             Int32(1),
+@@ -816,6 +1364,16 @@ def _kernel(device_index: int, chunks: int, has_sinks: bool):
+             Int32(0),
+             Float32(0),
+             Float32(0),
++            Int64(0),
++            Int32(0),
++            Int32(1),
++            Int32(1),
++            Int64(0),
++            Int64(0),
++            Int64(0),
++            Int32(0),
++            Int32(1),
++            Int32(1),
+             Int32(1),
+             make_fake_stream(),
+         )
+@@ -843,7 +1401,10 @@ def precompile(device_index: int, has_sinks: bool) -> None:
+ 
+     """
+     for chunks in (1, MAX_CHUNKS):
+-        _kernel(device_index, chunks, has_sinks)
++        for local in (False, True) if chunks == MAX_CHUNKS else (False,):
++            for q_rope in (False, True):
++                _kernel(device_index, chunks, has_sinks, q_rope, local)
++        _prefetch_kernel(device_index, chunks)
+         _max_tokens(device_index, chunks)
+ 
+ 
+@@ -859,30 +1420,52 @@ def _is_pool(cache: torch.Tensor) -> bool:
+     )
+ 
+ 
+-def supports_sparse_mla_cute(
++def _takes_q_rope(query: torch.Tensor, q_rope: QRope) -> bool:
++    """A BF16 query of 16-byte aligned rows, int64 positions for its tokens,
++    a contiguous FP32 [*, 64] cos || sin table and one FP32 scale."""
++    positions, cos_sin_cache, scale_inv = q_rope
++    return (
++        query.dtype == torch.bfloat16
++        and query.stride(0) % 8 == 0
++        and positions.dtype == torch.int64
++        and positions.dim() == 1
++        and positions.stride(0) == 1
++        and positions.numel() >= query.shape[0]
++        and cos_sin_cache.dtype == torch.float32
++        and cos_sin_cache.dim() == 2
++        and cos_sin_cache.shape[1] == 64
++        and cos_sin_cache.is_contiguous()
++        and cos_sin_cache.data_ptr() % 16 == 0
++        and scale_inv.dtype == torch.float32
++        and scale_inv.numel() == 1
++    )
++
++
++def _takes_launch(
+     query: torch.Tensor,
+     swa_kv_cache: torch.Tensor,
+     compressed_kv_cache: torch.Tensor,
+-    sparse_indices: torch.Tensor,
+-    sparse_topk_lens: torch.Tensor,
+     out: torch.Tensor,
+     bmm1_scale: float | torch.Tensor,
+     bmm2_scale: float | torch.Tensor,
+     sinks: torch.Tensor | None,
++    q_rope: QRope | None,
++    chunks: int,
+ ) -> bool:
+-    """Whether `sparse_mla_decode` takes these arguments: 16 FP8 query heads
+-    of 512 (BF16 output), FP8 pools, int32 index rows of at most 640 columns,
+-    scalar scales, FP32 sinks, and a batch whose clusters are all resident."""
++    """The checks of `supports_sparse_mla_cute` other than the indices'."""
+     if (
+-        query.dtype != torch.float8_e4m3fn
+-        or query.dim() != 3
++        query.dim() != 3
+         or query.shape[1:] != (HEADS, HEAD_DIM)
+         or query.stride(2) != 1
+         or query.stride(1) != HEAD_DIM
+-        or query.stride(0) % 16 != 0
+         or query.data_ptr() % 16 != 0
+     ):
+         return False
++    if q_rope is None:
++        if query.dtype != torch.float8_e4m3fn or query.stride(0) % 16 != 0:
++            return False
++    elif not _takes_q_rope(query, q_rope):
++        return False
+     tokens = query.shape[0]
+     if (
+         out.dtype != torch.bfloat16
+@@ -893,20 +1476,6 @@ def supports_sparse_mla_cute(
+         or out.data_ptr() % 16 != 0
+     ):
+         return False
+-    if (
+-        sparse_indices.dtype != torch.int32
+-        or sparse_indices.dim() != 2
+-        or sparse_indices.shape[0] != tokens
+-        or sparse_indices.stride(1) != 1
+-        or not 0 < sparse_indices.shape[1] <= MAX_CHUNKS * ROWS
+-    ):
+-        return False
+-    if (
+-        sparse_topk_lens.dtype != torch.int32
+-        or not sparse_topk_lens.is_contiguous()
+-        or sparse_topk_lens.numel() != tokens
+-    ):
+-        return False
+     if sinks is not None and (
+         sinks.dtype != torch.float32
+         or not sinks.is_contiguous()
+@@ -919,10 +1488,172 @@ def supports_sparse_mla_cute(
+         return False
+     if not (_is_pool(swa_kv_cache) and _is_pool(compressed_kv_cache)):
+         return False
+-    chunks = (sparse_indices.shape[1] + ROWS - 1) // ROWS
+     return 0 < tokens <= _max_tokens(query.device.index, chunks)
+ 
+ 
++def _takes_table(sparse_indices: torch.Tensor, sparse_topk_lens: torch.Tensor) -> bool:
++    """Int32 index rows of at most 640 columns and one int32 length a row."""
++    return (
++        sparse_indices.dtype == torch.int32
++        and sparse_indices.dim() == 2
++        and sparse_indices.stride(1) == 1
++        and 0 < sparse_indices.shape[1] <= MAX_CHUNKS * ROWS
++        and sparse_topk_lens.dtype == torch.int32
++        and sparse_topk_lens.is_contiguous()
++        and sparse_topk_lens.numel() == sparse_indices.shape[0]
++    )
++
++
++def supports_sparse_mla_cute(
++    query: torch.Tensor,
++    swa_kv_cache: torch.Tensor,
++    compressed_kv_cache: torch.Tensor,
++    sparse_indices: torch.Tensor,
++    sparse_topk_lens: torch.Tensor,
++    out: torch.Tensor,
++    bmm1_scale: float | torch.Tensor,
++    bmm2_scale: float | torch.Tensor,
++    sinks: torch.Tensor | None,
++    q_rope: QRope | None = None,
++) -> bool:
++    """Whether `sparse_mla_decode` takes these arguments: 16 FP8 query heads
++    of 512 (BF16 and unroped with `q_rope`; BF16 output), FP8 pools, int32
++    index rows of at most 640 columns, scalar scales, FP32 sinks, and a batch
++    whose clusters are all resident."""
++    if (
++        not _takes_table(sparse_indices, sparse_topk_lens)
++        or sparse_indices.shape[0] != query.shape[0]
++    ):
++        return False
++    chunks = (sparse_indices.shape[1] + ROWS - 1) // ROWS
++    return _takes_launch(
++        query,
++        swa_kv_cache,
++        compressed_kv_cache,
++        out,
++        bmm1_scale,
++        bmm2_scale,
++        sinks,
++        q_rope,
++        chunks,
++    )
++
++
++def supports_local_indices(
++    query: torch.Tensor,
++    swa_kv_cache: torch.Tensor,
++    compressed_kv_cache: torch.Tensor,
++    local: LocalIndices,
++    out: torch.Tensor,
++    bmm1_scale: float | torch.Tensor,
++    bmm2_scale: float | torch.Tensor,
++    sinks: torch.Tensor | None,
++    q_rope: QRope | None = None,
++) -> bool:
++    """Whether `sparse_mla_decode_local` takes these arguments: those of
++    `supports_sparse_mla_cute` at 640 columns, with `LocalIndices` of 512
++    16-byte aligned int32 top-k columns, 128 int32 SWA columns, int32 requests,
++    bool token flags and an int32 block table."""
++    tokens = query.shape[0]
++    topk, swa = local.topk, local.swa
++    if (
++        topk.dtype != torch.int32
++        or topk.shape != (tokens, LOCAL_TOPK)
++        or topk.stride(1) != 1
++        or topk.stride(0) % 4 != 0
++        or topk.data_ptr() % 16 != 0
++    ):
++        return False
++    if (
++        swa.dtype != torch.int32
++        or swa.shape != (tokens, SWA_COLUMNS)
++        or swa.stride(1) != 1
++    ):
++        return False
++    for flags, dtype in (
++        (local.token_to_req, torch.int32),
++        (local.token_valid, torch.bool),
++    ):
++        if (
++            flags.dtype != dtype
++            or flags.dim() != 1
++            or flags.stride(0) != 1
++            or flags.numel() < tokens
++        ):
++            return False
++    table = local.block_table
++    if table.dtype != torch.int32 or table.dim() != 2 or table.stride(1) != 1:
++        return False
++    return _takes_launch(
++        query,
++        swa_kv_cache,
++        compressed_kv_cache,
++        out,
++        bmm1_scale,
++        bmm2_scale,
++        sinks,
++        q_rope,
++        MAX_CHUNKS,
++    )
++
++
++def _launch(
++    query: torch.Tensor,
++    swa_kv_cache: torch.Tensor,
++    compressed_kv_cache: torch.Tensor,
++    indices: torch.Tensor,
++    lens: torch.Tensor | None,
++    local: LocalIndices | None,
++    out: torch.Tensor,
++    bmm1_scale: float,
++    bmm2_scale: float,
++    sinks: torch.Tensor | None,
++    q_rope: QRope | None,
++) -> None:
++    """Launch `SparseMlaDecodeCute` on `indices` (with `local`, its top-k)."""
++    tokens = query.shape[0]
++    width = indices.shape[1]
++    chunks = MAX_CHUNKS if local is not None else (width + ROWS - 1) // ROWS
++    _kernel(
++        query.device.index,
++        chunks,
++        sinks is not None,
++        q_rope is not None,
++        local is not None,
++    )(
++        Int64(query.data_ptr()),
++        Int32(query.stride(0)),
++        Int64(q_rope.positions.data_ptr() if q_rope is not None else 0),
++        Int64(q_rope.cos_sin_cache.data_ptr() if q_rope is not None else 0),
++        Int64(q_rope.scale_inv.data_ptr() if q_rope is not None else 0),
++        Int64(swa_kv_cache.data_ptr()),
++        Int32(swa_kv_cache.stride(-2)),
++        Int64(compressed_kv_cache.data_ptr()),
++        Int32(compressed_kv_cache.stride(-2)),
++        Int64(indices.data_ptr()),
++        Int32(indices.stride(0)),
++        Int32(width),
++        Int64(lens.data_ptr() if lens is not None else 0),
++        Int64(sinks.data_ptr() if sinks is not None else 0),
++        Int64(out.data_ptr()),
++        Int32(out.stride(0)),
++        Float32(bmm1_scale * LOG2E),
++        Float32(bmm2_scale),
++        Int64(local.swa.data_ptr() if local is not None else 0),
++        Int32(local.swa.stride(0) if local is not None else 0),
++        Int32(local.swa_block_size if local is not None else 1),
++        Int32(local.swa_block_span if local is not None else 1),
++        Int64(local.token_to_req.data_ptr() if local is not None else 0),
++        Int64(local.token_valid.data_ptr() if local is not None else 0),
++        Int64(local.block_table.data_ptr() if local is not None else 0),
++        Int32(local.block_table.stride(0) if local is not None else 0),
++        Int32(local.block_size if local is not None else 1),
++        Int32(local.block_span if local is not None else 1),
++        Int32(tokens),
++        current_cu_stream(),
++    )
++
++
+ def sparse_mla_decode(
+     query: torch.Tensor,
+     swa_kv_cache: torch.Tensor,
+@@ -933,12 +1664,14 @@ def sparse_mla_decode(
+     bmm1_scale: float,
+     bmm2_scale: float,
+     sinks: torch.Tensor | None,
++    q_rope: QRope | None = None,
+ ) -> None:
+     """Launch `SparseMlaDecodeCute` on the current stream (see
+     `supports_sparse_mla_cute` for the accepted layouts).
+ 
+     Args:
+-        query: [tokens, 16, 512] FP8 E4M3.
++        query: [tokens, 16, 512] FP8 E4M3, or with `q_rope` BF16 before its
++            RoPE and quantization.
+         swa_kv_cache: FP8 pool of 512-byte rows `stride(-2)` apart; the first
+             128 columns of `sparse_indices` are its row offsets.
+         compressed_kv_cache: The pool of the other columns, likewise.
+@@ -949,6 +1682,7 @@ def sparse_mla_decode(
+         bmm1_scale: Score scale (the softmax scale times the FP8 scales).
+         bmm2_scale: Output scale.
+         sinks: [16] FP32 attention sinks (natural log), or None.
++        q_rope: The RoPE and FP8 scale the kernel applies to a BF16 query.
+ 
+     """
+     assert supports_sparse_mla_cute(
+@@ -961,13 +1695,99 @@ def sparse_mla_decode(
+         bmm1_scale,
+         bmm2_scale,
+         sinks,
++        q_rope,
++    )
++    _launch(
++        query,
++        swa_kv_cache,
++        compressed_kv_cache,
++        sparse_indices,
++        sparse_topk_lens,
++        None,
++        out,
++        bmm1_scale,
++        bmm2_scale,
++        sinks,
++        q_rope,
++    )
++
++
++def sparse_mla_decode_local(
++    query: torch.Tensor,
++    swa_kv_cache: torch.Tensor,
++    compressed_kv_cache: torch.Tensor,
++    local: LocalIndices,
++    out: torch.Tensor,
++    bmm1_scale: float,
++    bmm2_scale: float,
++    sinks: torch.Tensor | None,
++    q_rope: QRope | None = None,
++) -> None:
++    """`sparse_mla_decode` on the table `build_flashinfer_mixed_sparse_indices`
++    would build from `local` (decode tokens, request-local top-k), without
++    building it: the kernel gathers the same KV rows under the same mask (see
++    `supports_local_indices` for the accepted layouts)."""
++    assert supports_local_indices(
++        query,
++        swa_kv_cache,
++        compressed_kv_cache,
++        local,
++        out,
++        bmm1_scale,
++        bmm2_scale,
++        sinks,
++        q_rope,
++    )
++    _launch(
++        query,
++        swa_kv_cache,
++        compressed_kv_cache,
++        local.topk,
++        None,
++        local,
++        out,
++        bmm1_scale,
++        bmm2_scale,
++        sinks,
++        q_rope,
++    )
++
++
++def supports_sparse_mla_prefetch(
++    swa_kv_cache: torch.Tensor,
++    compressed_kv_cache: torch.Tensor,
++    sparse_indices: torch.Tensor,
++    sparse_topk_lens: torch.Tensor,
++) -> bool:
++    """Whether `sparse_mla_prefetch` takes these arguments: the pools and
++    table `sparse_mla_decode` takes, for a batch it takes."""
++    if not _takes_table(sparse_indices, sparse_topk_lens):
++        return False
++    if not (_is_pool(swa_kv_cache) and _is_pool(compressed_kv_cache)):
++        return False
++    tokens = sparse_indices.shape[0]
++    chunks = (sparse_indices.shape[1] + ROWS - 1) // ROWS
++    return 0 < tokens <= _max_tokens(sparse_indices.device.index, chunks)
++
++
++def sparse_mla_prefetch(
++    swa_kv_cache: torch.Tensor,
++    compressed_kv_cache: torch.Tensor,
++    sparse_indices: torch.Tensor,
++    sparse_topk_lens: torch.Tensor,
++    sinks: torch.Tensor | None,
++    q_scale: torch.Tensor | None,
++) -> None:
++    """Launch `SparseMlaPrefetchCute` on the current stream for the table that
++    a later `sparse_mla_decode` of the same pools reads (see
++    `supports_sparse_mla_prefetch`); `sinks` and `q_scale` are that
++    decode's sinks and `QRope.scale_inv`, or None."""
++    assert supports_sparse_mla_prefetch(
++        swa_kv_cache, compressed_kv_cache, sparse_indices, sparse_topk_lens
+     )
+-    tokens = query.shape[0]
+     width = sparse_indices.shape[1]
+     chunks = (width + ROWS - 1) // ROWS
+-    _kernel(query.device.index, chunks, sinks is not None)(
+-        Int64(query.data_ptr()),
+-        Int32(query.stride(0)),
++    _prefetch_kernel(sparse_indices.device.index, chunks)(
+         Int64(swa_kv_cache.data_ptr()),
+         Int32(swa_kv_cache.stride(-2)),
+         Int64(compressed_kv_cache.data_ptr()),
+@@ -977,10 +1797,7 @@ def sparse_mla_decode(
+         Int32(width),
+         Int64(sparse_topk_lens.data_ptr()),
+         Int64(sinks.data_ptr() if sinks is not None else 0),
+-        Int64(out.data_ptr()),
+-        Int32(out.stride(0)),
+-        Float32(bmm1_scale * LOG2E),
+-        Float32(bmm2_scale),
+-        Int32(tokens),
++        Int64(q_scale.data_ptr() if q_scale is not None else 0),
++        Int32(sparse_indices.shape[0]),
+         current_cu_stream(),
+     )
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_topk_small.cu b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_topk_small.cu
+new file mode 100644
+index 0000000..976d026
+--- /dev/null
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_topk_small.cu
+@@ -0,0 +1,490 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++//
++// Adapted from SGLang (Apache-2.0):
++// https://github.com/sgl-project/sglang/blob/656331295619a4d0267b40b7da0b5cd5b549fcbc/python/sglang/kernels/jit/csrc/deepseek_v4/topk_bf16_small.cuh
++// which adapts DeepSelect's init-window select
++// (https://github.com/deepseek-ai/DeepSelect, MIT, see below).
++//
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2025 DeepSeek
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files (the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions:
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++//
++// The candidate consumers' top-k and remap (sparse_topk_small.py). Changes from
++// SGLang: the sgl_kernel helpers it uses are inlined, PDL is always on, and the
++// host entry takes torch tensors. Warps take their output slots from a prefix
++// in warp order instead of shared-memory atomics in arrival order, and the
++// thread at the tie quota keeps its lowest-numbered ties, so the output is
++// deterministic: the selected columns in ascending order, ties broken toward
++// the lowest column.
++
++#include <c10/cuda/CUDAStream.h>
++#include <c10/cuda/CUDAException.h>
++#include <torch/library.h>
++
++#include <cuda_bf16.h>
++
++#include <cstdint>
++
++namespace {
++
++using bf16_t = __nv_bfloat16;
++using bf16x2_t = __nv_bfloat162;
++
++constexpr uint32_t kWarpThreads = 32;
++constexpr uint32_t kFullMask = 0xFFFFFFFFu;
++
++/**
++ * \brief bf16 top-k of one row that fits in registers (rows of at most 16384
++ *        scores: the DeepSeek-V4.1 sparse indexer's consumer rows), fused with
++ *        a page-table transform.
++ *
++ * One CTA of 512 threads per row, up to 32 scores per thread held in registers.
++ * Two radix passes over the raw bf16 bytes locate the k-th largest value
++ * exactly, a census places every element relative to it, and the selected
++ * indices are staged in shared memory before one coalesced, page-transformed
++ * store. This is DeepSelect's init-window select.
++ *
++ * \note The value order used everywhere is the "distorted" order of the raw
++ *       bf16 bits (`x ^ (x < 0 ? 0xFFFF : 0x8000)`, negatives below positives,
++ *       -0 below +0). The histograms are indexed by the *raw* byte instead, and
++ *       the pivot search undoes the permutation once per lane, so no element
++ *       pays the distortion.
++ * \note NaN scores are not selected: the ordered compares never match them, so
++ *       a row with n positive NaNs yields its top (k - n) real scores and -1 in
++ *       the remaining slots (a negative NaN orders below -inf and is simply
++ *       never picked).
++ */
++struct TopKBF16Config {
++  static constexpr uint32_t kBlockSize = 512;
++  static constexpr uint32_t kNumWarps = kBlockSize / kWarpThreads;
++  static constexpr uint32_t kOccupancy = 3;
++  static constexpr uint32_t kVecSize = 8;
++  static constexpr uint32_t kMaxVecs = 4;
++  static constexpr uint32_t kElemsPerThread = kVecSize * kMaxVecs;
++  static constexpr uint32_t kMaxSeqLen = kBlockSize * kElemsPerThread;
++  static constexpr uint32_t kMaxTopK = 2048;
++  static constexpr uint32_t kNumBins = 256;
++  // the LSB pass sends out-of-bucket elements here
++  static constexpr uint32_t kSinkBin = kNumBins;
++  /// NOTE: in the MSB row the negative half lives 16 words further up. Raw
++  /// bytes 128 apart share a bank, so without it +x and -x with the same
++  /// exponent (the common case for centered data) collide on every histogram
++  /// update; measured as half of all atomic wavefronts.
++  static constexpr uint32_t kNegShift = 16;
++  // keeps both rows 16 B aligned
++  static constexpr uint32_t kHistStride = kNumBins + kNegShift + 4;
++  /// NOTE: a negative NaN. In the distorted order it sits below -inf, and every
++  /// ordered bf16 comparison against it is false, so padding is never counted
++  /// nor selected.
++  static constexpr uint32_t kPadElem = 0xFFFFu;
++  static constexpr uint32_t kNegZeroBits = 0x8000u;
++  // the census counters pack in 16 bits
++  static_assert(kMaxSeqLen == 16384 && kMaxSeqLen <= 0xFFFF);
++  // one census bit per element of the slice, in a uint32_t
++  static_assert(kElemsPerThread == 32);
++
++  struct alignas(16) Vec {
++    bf16x2_t pairs[kVecSize / 2];
++  };
++
++  struct Smem {
++    // each warp's census, packed (gt << 16 | eq)
++    uint32_t warp_gt_eq[kNumWarps];
++    uint32_t pivot_bin;
++    uint32_t pivot_remain;
++    union {
++      alignas(16) uint32_t histogram[2][kHistStride];
++      alignas(16) uint32_t stage[kMaxTopK];
++    };
++  };
++};
++
++struct TopKBF16Params {
++  const bf16_t* __restrict__ scores;
++  const int32_t* __restrict__ seq_lens;
++  const int32_t* __restrict__ page_table;
++  int32_t* __restrict__ page_indices;
++  int64_t score_stride;
++  int64_t page_table_stride;
++  int64_t page_indices_stride;
++  uint32_t topk;
++  uint32_t page_bits;
++};
++
++__device__ __forceinline__ void pdl_wait_primary() {
++  asm volatile("griddepcontrol.wait;" ::: "memory");
++}
++
++__device__ __forceinline__ void pdl_trigger_secondary() {
++  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
++}
++
++__device__ __forceinline__ uint32_t warp_inclusive_sum(uint32_t x,
++                                                       uint32_t lane_id) {
++#pragma unroll
++  for (uint32_t offset = 1; offset < kWarpThreads; offset <<= 1) {
++    const auto n = __shfl_up_sync(kFullMask, x, offset);
++    if (lane_id >= offset) x += n;
++  }
++  return x;
++}
++
++/// \brief Exclusive suffix scan: lane `L` gets the sum over lanes `> L`.
++__device__ __forceinline__ uint32_t
++warp_exclusive_suffix_sum(uint32_t x, uint32_t lane_id) {
++  uint32_t inc = x;
++#pragma unroll
++  for (uint32_t offset = 1; offset < kWarpThreads; offset <<= 1) {
++    const auto t = __shfl_down_sync(kFullMask, inc, offset);
++    if (lane_id + offset < kWarpThreads) inc += t;
++  }
++  return inc - x;
++}
++
++template <typename To, typename From>
++__device__ __forceinline__ To bitcast(const From& f) {
++  static_assert(sizeof(From) == sizeof(To));
++  return reinterpret_cast<const To&>(f);
++}
++
++struct TopKBF16Pivot {
++  uint32_t bin;     // in distorted (value-ascending) order, [0, 256)
++  uint32_t remain;  // how many elements of `bin` still have to be taken
++};
++
++/// Locate the bin holding the k-th largest element in a 256-bin histogram
++/// indexed by a raw byte; one warp, exactly one lane writes `smem.pivot_*`.
++/// `msb_mode`: lanes < 16 cover raw 0xFF..0x80 (negatives, reversed), lanes >=
++/// 16 raw 0x00..0x7F. `negative` (LSB mode only): the pivot bucket is negative,
++/// so the whole byte is reversed.
++__device__ __forceinline__ void topk_bf16_find_pivot_warp(
++    const uint32_t* hist, uint32_t k, bool msb_mode, bool negative,
++    uint32_t lane_id, TopKBF16Config::Smem& smem) {
++  using C = TopKBF16Config;
++  // lane L owns distorted bins [8L, 8L + 8)
++  const bool reverse = msb_mode ? lane_id < 16 : negative;
++  uint32_t raw_base =
++      reverse ? 0xF8 - 8 * lane_id : 8 * lane_id - (msb_mode ? 0x80 : 0);
++  if (msb_mode && reverse) raw_base += C::kNegShift;
++  const uint4 lo = *reinterpret_cast<const uint4*>(hist + raw_base);
++  const uint4 hi = *reinterpret_cast<const uint4*>(hist + raw_base + 4);
++  const uint32_t fwd[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
++  uint32_t count[8];
++#pragma unroll
++  for (uint32_t i = 0; i < 8; ++i) {
++    count[i] = reverse ? fwd[7 - i] : fwd[i];
++  }
++  uint32_t local = 0;
++#pragma unroll
++  for (uint32_t i = 0; i < 8; ++i) {
++    local += count[i];
++  }
++  // suffix[j] = number of elements in bins >= 8L + j
++  uint32_t suffix[9];
++  suffix[8] = warp_exclusive_suffix_sum(local, lane_id);
++#pragma unroll
++  for (int32_t j = 7; j >= 0; --j) {
++    suffix[j] = suffix[j + 1] + count[j];
++  }
++  // exactly one lane satisfies suffix[8] < k <= suffix[0]; inside it, the pivot
++  // is the largest offset j with suffix[j] >= k
++  const bool found = suffix[8] < k && k <= suffix[0];
++  uint32_t offset = 0;
++  uint32_t next = suffix[1];
++#pragma unroll
++  for (uint32_t j = 1; j < 8; ++j) {
++    if (suffix[j] >= k) {
++      offset = j;
++      next = suffix[j + 1];
++    }
++  }
++  if (found) {
++    smem.pivot_bin = 8 * lane_id + offset;
++    smem.pivot_remain = k - next;
++  }
++}
++
++/// One hit bit per element of an 8-wide vector, from the per-pair 16-bit masks
++/// of `__hgt2_mask` and friends.
++__device__ __forceinline__ uint32_t
++topk_bf16_pack_hits(const uint32_t (&m)[4]) {
++  // one flag byte per element (0xFF / 0x00), then signed dot products with
++  // -1, -2, -4, -8 and -16 .. -128 turn them into bits
++  const auto lo = __byte_perm(m[0], m[1], 0x7531);
++  const auto hi = __byte_perm(m[2], m[3], 0x7531);
++  const auto nib =
++      __dp4a(static_cast<int>(lo), static_cast<int>(0xF8FCFEFFu), 0);
++  return __dp4a(static_cast<int>(hi), static_cast<int>(0x80C0E0F0u), nib);
++}
++
++__global__ void __launch_bounds__(TopKBF16Config::kBlockSize,
++                                  TopKBF16Config::kOccupancy)
++    topk_bf16_small_kernel(const __grid_constant__ TopKBF16Params params) {
++  using C = TopKBF16Config;
++  using vec_t = C::Vec;
++  __shared__ C::Smem smem;
++
++  const auto bx = blockIdx.x;
++  const auto tx = threadIdx.x;
++  const auto lane_id = tx % kWarpThreads;
++  const auto warp_id = tx / kWarpThreads;
++  const auto topk = params.topk;
++  // a selected index i maps through this row's table to slot
++  // table[i >> page_bits] << page_bits | (i & mask); -1 past what the row has
++  const auto* __restrict__ table =
++      params.page_table + bx * params.page_table_stride;
++  auto* __restrict__ out =
++      params.page_indices + bx * params.page_indices_stride;
++  const auto page_bits = params.page_bits;
++  const auto page_mask = (1u << page_bits) - 1;
++  const auto transform = [&](uint32_t idx) -> int32_t {
++    return (table[idx >> page_bits] << page_bits) |
++           static_cast<int32_t>(idx & page_mask);
++  };
++
++  {
++    constexpr uint32_t kZeroVecs = sizeof(smem.histogram) / sizeof(uint4);
++    static_assert(sizeof(smem.histogram) % sizeof(uint4) == 0);
++#pragma unroll
++    for (uint32_t idx = tx; idx < kZeroVecs; idx += C::kBlockSize) {
++      reinterpret_cast<uint4*>(smem.histogram)[idx] = make_uint4(0, 0, 0, 0);
++    }
++  }
++
++  // The row lengths are written by the candidate expansion, which completes
++  // before the logits kernel this one waits on starts, so they load early.
++  const auto seq_len = static_cast<uint32_t>(params.seq_lens[bx]);
++  const auto* __restrict__ scores_row =
++      params.scores + bx * params.score_stride;
++  if (seq_len <= topk) {  // every element is selected, -1 past the row
++    pdl_wait_primary();
++    for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
++      out[t] = t < seq_len ? transform(t) : -1;
++    }
++    return pdl_trigger_secondary();
++  }
++  pdl_wait_primary();
++
++  // Contiguous slices of whole vectors, balanced so short rows still spread
++  // over the block. Only the last vector of a row can be partial; it is padded
++  // with NaNs (see kPadElem).
++  const uint32_t num_vecs = (seq_len + C::kVecSize - 1) / C::kVecSize;
++  const uint32_t num_full = seq_len / C::kVecSize;
++  const uint32_t vecs_per_thread = num_vecs / C::kBlockSize;
++  const uint32_t vecs_rem = num_vecs % C::kBlockSize;
++  const uint32_t vec_start = tx * vecs_per_thread + min(tx, vecs_rem);
++  const uint32_t num_my = vecs_per_thread + (tx < vecs_rem ? 1 : 0);
++  vec_t vecs[C::kMaxVecs];
++#pragma unroll
++  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
++    if (i >= num_my) break;
++    const auto v = vec_start + i;
++    if (v < num_full) {
++      const uint4 raw = reinterpret_cast<const uint4*>(scores_row)[v];
++      vecs[i] = bitcast<vec_t>(raw);
++    } else {
++      const auto* ptr =
++          reinterpret_cast<const uint16_t*>(scores_row) + v * C::kVecSize;
++      const auto n = seq_len - v * C::kVecSize;  // in [1, kVecSize)
++#pragma unroll
++      for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
++        vecs[i].pairs[j].x =
++            bitcast<bf16_t>(2 * j + 0 < n ? ptr[2 * j + 0]
++                                          : static_cast<uint16_t>(C::kPadElem));
++        vecs[i].pairs[j].y =
++            bitcast<bf16_t>(2 * j + 1 < n ? ptr[2 * j + 1]
++                                          : static_cast<uint16_t>(C::kPadElem));
++      }
++    }
++  }
++
++  __syncthreads();
++
++  // Pass 1: histogram of the raw high byte (sign + 7 exponent bits)
++  const auto hist_msb = smem.histogram[0];
++#pragma unroll
++  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
++    if (i >= num_my) break;
++#pragma unroll
++    for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
++      const auto raw = bitcast<uint32_t>(vecs[i].pairs[j]);
++      /// NOTE: spelled as byte extraction so the address is one PRMT + one
++      /// LEA per element
++      const auto b0 = __byte_perm(raw, 0, 0x4441);
++      const auto b1 = __byte_perm(raw, 0, 0x4443);
++      atomicAdd(hist_msb + b0 + (b0 >> 7) * C::kNegShift, 1);
++      atomicAdd(hist_msb + b1 + (b1 >> 7) * C::kNegShift, 1);
++    }
++  }
++  __syncthreads();
++
++  const auto pivot_of = [&](const uint32_t* hist, uint32_t k, bool msb_mode,
++                            bool neg) -> TopKBF16Pivot {
++    if (warp_id == 0)
++      topk_bf16_find_pivot_warp(hist, k, msb_mode, neg, lane_id, smem);
++    __syncthreads();
++    return {smem.pivot_bin, smem.pivot_remain};
++  };
++  const auto msb = pivot_of(hist_msb, topk, true, false);
++  const bool negative = msb.bin < 0x80;
++  // the raw high byte
++  const auto pivot_hi = negative ? 0xFF - msb.bin : msb.bin - 0x80;
++
++  // Pass 2: among elements sharing the pivot's high byte, histogram the raw low
++  // byte. The high bytes are compared as tiny positive bf16 values (exact), the
++  // others land in the sink bin.
++  const auto hist_lsb = smem.histogram[1];
++  const auto pivot_hi_x2 = bitcast<bf16x2_t>(pivot_hi << 16 | pivot_hi);
++  constexpr uint32_t kSinkBinX2 = C::kSinkBin << 16 | C::kSinkBin;
++#pragma unroll
++  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
++    if (i >= num_my) break;
++#pragma unroll
++    for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
++      const auto raw = bitcast<uint32_t>(vecs[i].pairs[j]);
++      const auto hi = __byte_perm(raw, 0, 0x5341);  // {byte1, 0, byte3, 0}
++      const auto sel = __heq2_mask(bitcast<bf16x2_t>(hi), pivot_hi_x2);
++      const auto lo = raw & 0x00FF00FFu;
++      // sel ? lo : kSinkBin
++      const auto bins = (sel & lo) | (~sel & kSinkBinX2);
++      atomicAdd(hist_lsb + __byte_perm(bins, 0, 0x4410), 1);  // bins & 0xFFFF
++      atomicAdd(hist_lsb + __byte_perm(bins, 0, 0x4432), 1);  // bins >> 16
++    }
++  }
++  __syncthreads();
++
++  const auto lsb = pivot_of(hist_lsb, msb.remain, false, negative);
++  const uint32_t pivot_lo = negative ? 0xFF - lsb.bin : lsb.bin;
++  const uint32_t pivot_bits = pivot_hi << 8 | pivot_lo;
++  const auto pivot_x2 = bitcast<bf16x2_t>(pivot_bits << 16 | pivot_bits);
++
++  // Census: one bit per element of the slice, in element order (vector i
++  // fills byte i)
++  uint32_t gt_mask = 0;
++  uint32_t eq_mask = 0;
++#pragma unroll
++  for (uint32_t i = 0; i < C::kMaxVecs; ++i) {
++    if (i >= num_my) break;
++    uint32_t gt[4], eq[4];
++#pragma unroll
++    for (uint32_t j = 0; j < C::kVecSize / 2; ++j) {
++      gt[j] = __hgt2_mask(vecs[i].pairs[j], pivot_x2);
++      eq[j] = __heq2_mask(vecs[i].pairs[j], pivot_x2);
++    }
++    // drop the new byte into slot i, keeping the other three
++    constexpr uint32_t kInsert[4] = {0x3214, 0x3240, 0x3410, 0x4210};
++    gt_mask = __byte_perm(gt_mask, topk_bf16_pack_hits(gt), kInsert[i]);
++    eq_mask = __byte_perm(eq_mask, topk_bf16_pack_hits(eq), kInsert[i]);
++  }
++  const uint32_t cnt_gt = __popc(gt_mask);
++  const uint32_t cnt_eq = __popc(eq_mask);
++
++  // Block-wide exclusive prefix of (gt, eq), packed, in thread order: a warp
++  // scan, then each warp sums the totals of the warps before it.
++  const uint32_t local = cnt_gt << 16 | cnt_eq;
++  const uint32_t warp_inc = warp_inclusive_sum(local, lane_id);
++  if (lane_id == kWarpThreads - 1) smem.warp_gt_eq[warp_id] = warp_inc;
++  __syncthreads();
++  const uint32_t warp_total =
++      lane_id < C::kNumWarps ? smem.warp_gt_eq[lane_id] : 0;
++  const uint32_t totals = __reduce_add_sync(kFullMask, warp_total);
++  const uint32_t warp_base =
++      __reduce_add_sync(kFullMask, lane_id < warp_id ? warp_total : 0);
++  const uint32_t before = warp_base + warp_inc - local;
++
++  // Everything above the pivot is taken, plus `remain` of the elements equal
++  // to it.
++  uint32_t eq_total = lsb.remain;
++  if (pivot_bits == C::kNegZeroBits) {
++    /// NOTE: the census compares as floats, so a -0 pivot also sees +0 as equal
++    /// while the histogram ranked +0 above it. Both are worth the same, so let
++    /// the equal quota absorb them: the quota then has to come from the census
++    /// total.
++    eq_total = topk - (totals >> 16);
++  }
++  const uint32_t gt_before = before >> 16;
++  const uint32_t eq_before = before & 0xFFFF;
++  const uint32_t eq_start = min(eq_before, eq_total);
++  const uint32_t eq_quota = min(eq_before + cnt_eq, eq_total) - eq_start;
++  // keep only the lowest-numbered `eq_quota` of the equal bits
++  if (eq_quota == 0) {
++    eq_mask = 0;
++  } else {
++#pragma unroll 1
++    for (uint32_t n = cnt_eq; n > eq_quota; --n) {
++      eq_mask ^= 1u << (31 - __clz(eq_mask));
++    }
++  }
++
++  uint32_t hits = gt_mask | eq_mask;
++  auto* dst = smem.stage + gt_before + eq_start;
++  const uint32_t elem_base = vec_start * C::kVecSize;
++  while (hits != 0) {
++    const auto e = __ffs(hits) - 1;
++    hits &= hits - 1;
++    *dst++ = elem_base + e;
++  }
++
++  pdl_trigger_secondary();
++  __syncthreads();
++
++  // Slots past the census total were never staged (only NaN scores cause that:
++  // counted by the histogram, never selected); write -1 there.
++  const uint32_t num_staged = (totals >> 16) + min(totals & 0xFFFFu, eq_total);
++  for (uint32_t t = tx; t < topk; t += C::kBlockSize) {
++    out[t] = t < num_staged ? transform(smem.stage[t]) : -1;
++  }
++}
++
++void topk_bf16_small(const at::Tensor& scores, const at::Tensor& seq_lens,
++                     const at::Tensor& page_table, at::Tensor& page_indices,
++                     int64_t page_bits) {
++  const TopKBF16Params params{
++      .scores = reinterpret_cast<const bf16_t*>(scores.data_ptr()),
++      .seq_lens = seq_lens.data_ptr<int32_t>(),
++      .page_table = page_table.data_ptr<int32_t>(),
++      .page_indices = page_indices.data_ptr<int32_t>(),
++      .score_stride = scores.stride(0),
++      .page_table_stride = page_table.stride(0),
++      .page_indices_stride = page_indices.stride(0),
++      .topk = static_cast<uint32_t>(page_indices.size(1)),
++      .page_bits = static_cast<uint32_t>(page_bits),
++  };
++  cudaLaunchAttribute attr;
++  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
++  attr.val.programmaticStreamSerializationAllowed = 1;
++  cudaLaunchConfig_t config = {};
++  config.gridDim = dim3(static_cast<uint32_t>(scores.size(0)));
++  config.blockDim = dim3(TopKBF16Config::kBlockSize);
++  config.stream = c10::cuda::getCurrentCUDAStream(scores.get_device());
++  config.attrs = &attr;
++  config.numAttrs = 1;
++  C10_CUDA_CHECK(cudaLaunchKernelEx(&config, topk_bf16_small_kernel, params));
++}
++
++}  // namespace
++
++TORCH_LIBRARY(sd_sparse_topk_small, m) {
++  m.def(
++      "topk(Tensor scores, Tensor seq_lens, Tensor page_table, "
++      "Tensor(a!) page_indices, int page_bits) -> ()",
++      &topk_bf16_small);
++}
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_topk_small.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_topk_small.py
+new file mode 100644
+index 0000000..6570b6c
+--- /dev/null
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/sparse_topk_small.py
+@@ -0,0 +1,93 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# The kernel is adapted from SGLang (Apache-2.0):
++# https://github.com/sgl-project/sglang/blob/656331295619a4d0267b40b7da0b5cd5b549fcbc/python/sglang/kernels/jit/csrc/deepseek_v4/topk_bf16_small.cuh  # noqa: E501
++"""The candidate consumers' top-k and its remap with the `topk_bf16_small`
++kernel (`sparse_topk_small.cu`).
++
++A candidate consumer scores only its candidate blocks (DeepGEMM's paged sparse
++MQA logits): row `r` of the BF16 sparse logits scores, in column
++`j < ends[r]`, the token at request-local position
++`blocks[r, j >> s] << s | (j & (2^s - 1))`, where `blocks` holds the row's
++sparse block ids of `2^s` tokens each. One CTA of 512 threads a row
++holds the row in registers, finds the exact k-th largest value with two radix
++histograms of the raw BF16 bytes and writes the selected columns through the
++block table in ascending order: every column above the k-th value, then the
++lowest-numbered ones equal to it. A row of at most `k` columns gets all of
++them, and -1 pads the rest of the `k` slots (also one slot per positive NaN,
++which is never selected). It waits on its predecessor grid before reading the
++logits and lets its dependents launch once its picks are staged.
++
++Torch builds the op into its extension cache at warm-up (`build`) for each
++device's architecture; the TP ranks share one build.
++"""
++
++from collections.abc import Callable
++from functools import cache
++from pathlib import Path
++
++import torch
++
++_SOURCE = Path(__file__).with_name("sparse_topk_small.cu")
++
++MAX_COLUMNS = 16384
++MAX_K = 2048
++
++
++@cache
++def build(device_index: int) -> Callable[..., None]:
++    """Build (or load the cached build of) the op for the device's
++    architecture."""
++    from torch.utils.cpp_extension import load
++
++    major, minor = torch.cuda.get_device_capability(device_index)
++    arch = f"{major}{minor}a"
++    load(
++        name=f"sd_sparse_topk_small_sm{arch}",
++        sources=[str(_SOURCE)],
++        extra_cuda_cflags=["-O3", f"-gencode=arch=compute_{arch},code=sm_{arch}"],
++        is_python_module=False,
++    )
++    return torch.ops.sd_sparse_topk_small.topk
++
++
++def supports_sparse_topk_small(width: int, k: int, block_size: int) -> bool:
++    """Whether `sparse_topk_small` takes rows of `width` logits for `k` and
++    `block_size`-token sparse blocks."""
++    return (
++        0 < width <= MAX_COLUMNS
++        and width % 8 == 0
++        and 0 < k <= MAX_K
++        and block_size & (block_size - 1) == 0
++    )
++
++
++def sparse_topk_small(
++    logits: torch.Tensor,
++    ends: torch.Tensor,
++    blocks: torch.Tensor,
++    block_size: int,
++    out: torch.Tensor,
++) -> None:
++    """Launch `topk_bf16_small` on the current stream.
++
++    Args:
++        logits: [rows, width] BF16 sparse logits (16-byte aligned rows), row
++            `r` valid below `ends[r]` (see `supports_sparse_topk_small`).
++        ends: Contiguous [rows] int32 valid column counts.
++        blocks: [rows, width // block_size] int32 sparse block ids (unit
++            column stride), the request-local blocks backing the columns.
++        block_size: Tokens a sparse block.
++        out: [rows, k] int32 (unit column stride) for the request-local
++            positions.
++
++    """
++    rows, width = logits.shape
++    assert supports_sparse_topk_small(width, out.shape[1], block_size)
++    assert logits.dtype == torch.bfloat16 and logits.stride(1) == 1
++    assert logits.stride(0) % 8 == 0 and logits.data_ptr() % 16 == 0
++    assert ends.dtype == torch.int32 and ends.is_contiguous() and ends.numel() == rows
++    assert blocks.dtype == torch.int32 and blocks.stride(1) == 1
++    assert blocks.shape[0] >= rows and blocks.shape[1] * block_size >= width
++    assert out.dtype == torch.int32 and out.stride(1) == 1 and out.shape[0] == rows
++    build(logits.device.index)(logits, ends, blocks, out, block_size.bit_length() - 1)
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/step.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/step.py
+index 675a761..c6fbcfe 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/step.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/attention/step.py
+@@ -23,9 +23,17 @@ low-batch kernels where they apply:
+   the index key; the candidate source starts the candidate consumers'
+   expansion on a side stream right after its indexer, and index sources first
+   join the side-stream sparse-index builds, which read the top-k indices they
+-  overwrite.
++  overwrite. The indexers the plan does not take (the stock dense indexer and
++  the candidate consumers) reset their top-k rows there, before the index query
++  and key are ready.
+ - The sparse MLA reuses the step's sparse-index tables and runs on persistent
+   KV counters (`sparse_mla`).
++- With `kv_stream` (the target's layers), the CuTe sparse-MLA kernel ropes
++  and quantizes the query and the fused Q/KV norm writes the KV cache (an
++  unfused norm leaves the KV insert to `kv_stream`, beside `wq_b`), so
++  `wq_b` alone precedes the attention and launches it early.
++- With `prefetch`, a layer whose sparse-index table an earlier layer built
++  prefetches the table's KV rows into L2 (`sparse_mla.SparseMlaPrefetch`).
+ 
+ `wo_b`'s output is TP-partial: the next boundary reduces it. The DSpark
+ draft's stock layers reduce `wo_b` themselves, so for them the step projects
+@@ -40,8 +48,12 @@ import torch
+ from vllm.forward_context import get_forward_context
+ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+ from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
++from vllm.model_executor.layers.sparse_mqa_indexer import SparseMQAIndexer
+ from vllm.models.deepseek_v41.attention import DeepseekV4Indexer
+-from vllm.models.deepseek_v41.common.ops.query_quant import fused_q_kv_rmsnorm_quant
++from vllm.models.deepseek_v41.common.ops.query_quant import (
++    KVCacheInsert,
++    fused_q_kv_rmsnorm_quant,
++)
+ 
+ from ...flashinfer_sparse import DeepseekV4FlashInferMLAAttention
+ from ...ops.o_proj import dsv41_o_proj
+@@ -50,6 +62,7 @@ from .aux_projections import aux_projection_gemm, aux_projection_gemm_accepts
+ from .indexer import (
+     CandidateOverlap,
+     DecodeRowsPlan,
++    consume_decode_rows,
+     finish_decode_rows,
+     plan_decode_rows,
+     rope_quant_q,
+@@ -61,7 +74,8 @@ from .mxfp8 import (
+     projection_mm,
+     wide_or_pinned_mm,
+ )
+-from .sparse_mla import SparseIndexTables, SparseMlaDecode
++from .sparse_mla import SparseIndexTables, SparseMlaDecode, SparseMlaPrefetch
++from .sparse_mla_cute import HEADS, MAX_CHUNKS, SWA_COLUMNS, QRope, _max_tokens
+ 
+ if TYPE_CHECKING:
+     from ...ops.cute_dsl import LamportAllGather
+@@ -100,10 +114,13 @@ class AttentionStep:
+         source: CandidateOverlap | None,
+         consumer: CandidateOverlap | None,
+         all_gather: "LamportAllGather | None",
++        kv_stream: torch.cuda.Stream | None = None,
++        prefetch: SparseMlaPrefetch | None = None,
+     ) -> None:
+         self.attn = attn
+         self.tables = tables
+         self.mla = mla
++        self.prefetch = prefetch
+         # Gathers the row-sharded indexer's slices.
+         self.all_gather = all_gather
+         self.publisher = (
+@@ -125,6 +142,23 @@ class AttentionStep:
+         self.key_gemm = wk is not None and aux_projection_gemm_accepts([wk])
+         # start, latent ready, index key done, index query done.
+         self._events = [torch.cuda.Event() for _ in range(4)]
++        # Where set, the CuTe sparse-MLA kernel ropes the query itself, and the KV
++        # insert runs on this stream beside wq_b unless the fused norm does it.
++        self.kv_stream = (
++            kv_stream
++            if attn.kv_cache_torch_dtype == torch.float8_e4m3fn
++            and not attn.use_pcp
++            and not attn.accepts_unnormed_unroped_query
++            and attn.n_local_heads == attn.padded_heads == HEADS
++            and attn.window_size == SWA_COLUMNS
++            else None
++        )
++        self._kv_done = torch.cuda.Event()
++
++    @property
++    def _norm_fused(self) -> bool:
++        attn = self.attn
++        return attn.q_lora_rank % 32 == 0 and attn._can_fuse_query_quant
+ 
+     def run(
+         self,
+@@ -136,18 +170,44 @@ class AttentionStep:
+         """The layer's TP-partial output for input `x` (`quant`: the same
+         input as MXFP8), published when `wo_b` publishes."""
+         attn = self.attn
++        if self.prefetch is not None:
++            # The query scale the attention reads with the fused query RoPE.
++            fused = self.kv_stream is not None
++            self.prefetch.issue(
++                attn, attn._flashinfer_fp8_q_scale_inv if fused else None
++            )
+         out = attn._alloc_attn_out(x.shape[0], x)
+         assert isinstance(out, torch.Tensor)
+         qr_kv, kv_score, indexer_weights = self._input_projections(x, quant, step)
+-        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+-        q, index_q, index_q_scale, index_weights, plan = self._prepare(
+-            qr, kv, qr_scale, kv_score, indexer_weights, positions, x.shape[0], step
++        insert = self._kv_insert(positions, step)
++        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv, insert)
++        q, index_q, index_q_scale, index_weights, plan, q_rope = self._prepare(
++            qr,
++            kv,
++            qr_scale,
++            kv_score,
++            indexer_weights,
++            positions,
++            x.shape[0],
++            step,
++            insert,
+         )
+         indexer = attn.indexer
+         if indexer is not None and index_q is not None:
+             assert index_weights is not None
+             self._indexer(indexer, x, index_q, index_q_scale, index_weights, plan, step)
+-        self.mla.run(attn, q, out)
++        if q_rope is None:
++            self.mla.run(attn, q, out)
++        else:
++            if not self._norm_fused:
++                # The attention reads the KV inserted beside wq_b.
++                torch.cuda.current_stream().wait_event(self._kv_done)
++            if not self.mla.run(attn, q, out, q_rope):
++                # The stock query (and the same KV again) for TRTLLM-gen.
++                q = attn._fused_qnorm_rope_kv_insert(
++                    q, kv, positions, get_forward_context().attn_metadata
++                )
++                self.mla.run(attn, q, out)
+         # The fused wo_a triggers wo_b early up to WIDE_LOW_LATENCY_MAX_ROWS,
+         # where wo_b runs on the low-latency GEMM (above 8 rows, where its shape
+         # has a wide tactic), which loads its weights before its own wait.
+@@ -199,6 +259,9 @@ class AttentionStep:
+         streams = attn.aux_stream_list if step.overlap_inputs else None
+         start = attn.ln_events[0]
+         start.record()
++        # With side streams, fused_wqa_wkv is captured before the side projections
++        # so that it directly follows the boundary's fused kernel in the PDL chain.
++        qr_kv = self._wqa_wkv(x, quant, step) if streams is not None else None
+         results: list[torch.Tensor | None] = [None, None]
+         for i, fn in enumerate(aux_fns):
+             if fn is None:
+@@ -212,26 +275,38 @@ class AttentionStep:
+                 results[i] = fn()
+                 attn.ln_events[1 + i].record()
+ 
+-        if quant is None:
+-            qr_kv = attn._fused_wqa_wkv_gemm(x)
+-        else:
+-            qr_kv = None
+-            if self.wqa_mxfp8:
+-                qr_kv = projection_mm(attn.fused_wqa_wkv, quant, step.low_batch)
+-            if qr_kv is None:
+-                qr_kv = attn.fused_wqa_wkv(quant)[0]
++        if qr_kv is None:
++            qr_kv = self._wqa_wkv(x, quant, step)
+         return qr_kv, results[0], results[1]
+ 
++    def _wqa_wkv(
++        self,
++        x: torch.Tensor,
++        quant: QuantizedActivation | None,
++        step: "DecodeStep",
++    ) -> torch.Tensor:
++        """`fused_wqa_wkv` of the layer input `x` (`quant`: as MXFP8)."""
++        attn = self.attn
++        if quant is None:
++            return attn._fused_wqa_wkv_gemm(x)
++        qr_kv = None
++        if self.wqa_mxfp8:
++            qr_kv = projection_mm(attn.fused_wqa_wkv, quant, step.low_batch)
++        if qr_kv is None:
++            qr_kv = attn.fused_wqa_wkv(quant)[0]
++        return qr_kv
++
+     def _split_qkv_and_norm(
+-        self, qr_kv: torch.Tensor
++        self, qr_kv: torch.Tensor, insert: KVCacheInsert | None
+     ) -> tuple[torch.Tensor | QuantizedActivation, torch.Tensor | None, torch.Tensor]:
+         """`attn._split_qkv_and_norm`, with the fused norm triggering its
+         PDL dependents early up to `WIDE_LOW_LATENCY_MAX_ROWS` rows: there
+         this step's `wq_b` runs on the low-latency GEMM (above 8 rows, where
+         its shape has a wide tactic), which loads its weights before its own
+-        wait, overlapping them with the norm."""
++        wait, overlapping them with the norm. The fused norm also does
++        `insert`."""
+         attn = self.attn
+-        if attn.q_lora_rank % 32 or not attn._can_fuse_query_quant:
++        if not self._norm_fused:
+             return attn._split_qkv_and_norm(qr_kv)
+         qr, kv = qr_kv.split([attn.q_lora_rank, attn.head_dim], dim=-1)
+         qr_quant, kv = fused_q_kv_rmsnorm_quant(
+@@ -241,6 +316,7 @@ class AttentionStep:
+             attn.kv_norm.weight.data,
+             attn.eps,
+             early_trigger=qr.shape[0] <= WIDE_LOW_LATENCY_MAX_ROWS,
++            kv_insert=insert,
+         )
+         return qr_quant, None, kv
+ 
+@@ -254,12 +330,14 @@ class AttentionStep:
+         positions: torch.Tensor,
+         num_tokens: int,
+         step: "DecodeStep",
++        insert: KVCacheInsert | None,
+     ) -> tuple[
+         torch.Tensor,
+         torch.Tensor | None,
+         torch.Tensor | None,
+         torch.Tensor | None,
+         DecodeRowsPlan | None,
++        QRope | None,
+     ]:
+         """`_prepare_and_attn` up to the indexer, with the indexer inputs on
+         side streams.
+@@ -270,7 +348,8 @@ class AttentionStep:
+         key; the current stream runs the main query and KV insertion, a dense
+         indexer's plan (`plan_decode_rows`), then the compressed-cache
+         insertion once the latent is ready. Returns the query, the indexer
+-        query, its scale and weights, and the dense indexer's plan.
++        query, its scale and weights, the dense indexer's plan, and with
++        `insert` the `QRope` the attention applies to the BF16 query.
+         """
+         attn = self.attn
+         indexer, compressor = attn.indexer, attn.compressor
+@@ -308,15 +387,17 @@ class AttentionStep:
+                     self._produce_k(indexer, latent, positions, step)
+                 index_k_done.record()
+ 
++        q_rope = self._insert_kv_aside(kv, insert)
+         q = None
+         if self.wq_b_mxfp8:
+             q = projection_mm(attn.wq_b, qr, step.low_batch)
+         if q is None:
+             q = attn._wq_b_proj(qr, qr_scale)
+         q = q.view(-1, attn.n_local_heads, attn.head_dim)
+-        q = attn._fused_qnorm_rope_kv_insert(
+-            q, kv, positions, get_forward_context().attn_metadata
+-        )
++        if q_rope is None:
++            q = attn._fused_qnorm_rope_kv_insert(
++                q, kv, positions, get_forward_context().attn_metadata
++            )
+         # The plan reads neither the index query nor the keys: this stream
+         # would otherwise wait for them here.
+         plan = None
+@@ -324,13 +405,82 @@ class AttentionStep:
+             # The side-stream table builds read the top-k rows it resets.
+             self.tables.join()
+             plan = plan_decode_rows(indexer.indexer_op, num_tokens)
++        if (
++            indexer is not None
++            and plan is None
++            and isinstance(indexer.indexer_op, SparseAttnIndexer | SparseMQAIndexer)
++        ):
++            # The reset the indexer would run once the index query and key are
++            # ready (sparse_attn_indexer's, SparseMQAIndexer.forward's).
++            self.tables.join()
++            indexer.indexer_op.topk_indices_buffer[:num_tokens] = -1
+         if compressor is not None:
+             latent_ready.wait()
+             compressor.insert_cache(latent, positions, attn.rotary_emb)
+             index_k_done.wait()
+         if indexer is not None:
+             index_q_done.wait()
+-        return q, index_q, index_q_scale, index_weights, plan
++        return q, index_q, index_q_scale, index_weights, plan, q_rope
++
++    def _kv_insert(
++        self, positions: torch.Tensor, step: "DecodeStep"
++    ) -> KVCacheInsert | None:
++        """With `kv_stream`, the step's KV insert into the FP8 SWA cache that
++        the CuTe sparse-MLA kernel reads; None where that kernel would not
++        take the step's rows."""
++        if self.kv_stream is None or step.rows > _max_tokens(
++            positions.device.index, MAX_CHUNKS
++        ):
++            return None
++        attn = self.attn
++        attn_metadata = get_forward_context().attn_metadata
++        assert isinstance(attn_metadata, dict)
++        swa_metadata = cast(Any, attn_metadata[attn.swa_cache_layer.prefix])
++        cache = attn.swa_cache_layer.kv_cache
++        if (
++            cache.dtype != torch.float8_e4m3fn
++            or swa_metadata.decode_swa_width != SWA_COLUMNS
++        ):
++            return None
++        return KVCacheInsert(
++            cache,
++            swa_metadata.slot_mapping,
++            positions,
++            attn.rotary_emb.cos_sin_cache,
++            swa_metadata.block_size,
++            attn._flashinfer_fp8_kv_scale,
++        )
++
++    def _insert_kv_aside(
++        self, kv: torch.Tensor, insert: KVCacheInsert | None
++    ) -> QRope | None:
++        """The `QRope` for the CuTe sparse-MLA kernel's query half of
++        `_fused_qnorm_rope_kv_insert`, after running the KV half
++        (`fused_deepseek_v4_kv_rope_insert`) on `kv_stream` unless the norm
++        did it. None without `insert`."""
++        if insert is None:
++            return None
++        attn = self.attn
++        if not self._norm_fused:
++            assert self.kv_stream is not None
++            self.kv_stream.wait_event(self._events[0])
++            with torch.cuda.stream(self.kv_stream):
++                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
++                    kv,
++                    insert.cache,
++                    insert.slot_mapping,
++                    insert.positions,
++                    insert.cos_sin_cache,
++                    insert.block_size,
++                    insert.scale,
++                    attn.kv_mxfp8,
++                )
++                self._kv_done.record()
++        return QRope(
++            insert.positions,
++            insert.cos_sin_cache,
++            attn._flashinfer_fp8_q_scale_inv,
++        )
+ 
+     def _produce_k(
+         self,
+@@ -380,16 +530,42 @@ class AttentionStep:
+         its `plan`."""
+         q_quant = (index_q, index_q_scale) if index_q_scale is not None else index_q
+         op = indexer.indexer_op
+-        if isinstance(op, SparseAttnIndexer):
+-            finish_decode_rows(op, x, q_quant, index_weights, plan, self.all_gather)
+-        else:
+-            # The side-stream table builds read the top-k indices this
+-            # overwrites.
+-            self.tables.join()
+-            if self.consumer is not None:
+-                self.consumer.join()
+-            op(x, q_quant, None, index_weights)
+-        if self.source is not None and self.source.warmed:
++        # The reset _prepare ran replaces the indexer's own.
++        filled = plan is None and isinstance(op, SparseAttnIndexer | SparseMQAIndexer)
++        if filled:
++            assert isinstance(op, SparseAttnIndexer | SparseMQAIndexer)
++            op.skip_topk_buffer_clear = True
++        try:
++            if isinstance(op, SparseAttnIndexer):
++                if (
++                    plan is not None
++                    and self.source is not None
++                    and self.source.can_fork()
++                ):
++                    # The candidate blocks are selected on the expansion's
++                    # stream, after the token top-k (see below).
++                    plan.defer_blocks = True
++                finish_decode_rows(op, x, q_quant, index_weights, plan, self.all_gather)
++            else:
++                # The side-stream table builds read the top-k indices this
++                # overwrites.
++                self.tables.join()
++                if self.consumer is not None:
++                    self.consumer.join()
++                if not (
++                    isinstance(op, SparseMQAIndexer)
++                    and consume_decode_rows(op, q_quant, index_weights)
++                ):
++                    op(x, q_quant, None, index_weights)
++        finally:
++            if filled:
++                assert isinstance(op, SparseAttnIndexer | SparseMQAIndexer)
++                op.skip_topk_buffer_clear = False
++        if plan is not None and plan.blocks is not None:
++            # The deferred candidate-block selection, which fork runs on its stream.
++            assert self.source is not None
++            self.source.fork(plan.blocks, plan.block_reads)
++        elif self.source is not None and self.source.warmed:
+             self.source.fork()
+ 
+     def _wo_b_low_batch(self, z: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py
+index d35d7b9..f2bc18e 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/boundary/all_reduce.py
+@@ -10,7 +10,7 @@ from vllm.distributed import get_tp_group
+ from vllm.platforms import current_platform
+ 
+ from ...ops.cute_dsl import AllReduceMHC
+-from .. import FUSED_MHC_MAX_ROWS
++from .. import FUSED_MHC_MAX_ROWS, LOW_BATCH_MAX_ROWS
+ 
+ 
+ class BoundaryAllReduce(AllReduceMHC):
+@@ -31,6 +31,11 @@ class BoundaryAllReduce(AllReduceMHC):
+             device=current_platform.current_device(),
+             quantize_layer_input=quantize_layer_input,
+             residual_only=True,
++            # The plain and quant consumers' dependents read only weights before their
++            # own wait.
++            plain_trigger="poll",
++            quant_trigger="start",
++            finalize_trigger_max_rows=LOW_BATCH_MAX_ROWS,
+         )
+         group = get_tp_group()
+         self.tp = group.world_size
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py
+index 4115ec4..60aa5a9 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py
+@@ -96,6 +96,9 @@ TILE = 8
+ MAX_ROWS = 192
+ # The row counts the route kernel and the front are built for.
+ WIDTHS = tuple(w for w in (8, 16, 32, 64, 128, 192) if w <= MAX_ROWS)
++# SMs the persistent GEMMs leave free: their CTAs hold their SMs until the GEMM
++# ends, and the shared expert's stream would otherwise wait for their tail.
++RESERVED_SMS = 16
+ 
+ 
+ def width(rows: int) -> int:
+@@ -321,7 +324,7 @@ class RoutedExpertGemm:
+             Int32(self.experts),
+             Int32(cta_words(routing.ctas)),
+             Int32(padded_rows),
+-            Int32(_sm_count(self.device_index)),
++            Int32(_sm_count(self.device_index) - RESERVED_SMS),
+             current_cu_stream(),
+         )
+         return h_values, h_scales
+@@ -346,7 +349,7 @@ class RoutedExpertGemm:
+             Int32(TILE * routing.ctas),
+             Int32(self.experts),
+             Int32(cta_words(routing.ctas)),
+-            Int32(_sm_count(self.device_index)),
++            Int32(_sm_count(self.device_index) - RESERVED_SMS),
+             current_cu_stream(),
+         )
+         return UnfinalizedMoEOutput(
+@@ -493,7 +496,7 @@ def _finalize_kernel(device_index: int):
+ 
+ @cache
+ def _sm_count(device_index: int) -> int:
+-    """Streaming multiprocessors of a device: the persistent GEMMs' CTAs."""
++    """Streaming multiprocessors of a device."""
+     return torch.cuda.get_device_properties(device_index).multi_processor_count
+ 
+ 
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm_cute.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm_cute.py
+index 09e5cbe..bff1181 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm_cute.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm_cute.py
+@@ -68,8 +68,8 @@ Warps: 0 loads A and its scales, 1 loads B and its scales, 2 issues the MMAs,
+ 4-7 run the epilogue (warp 3 is idle).
+ 
+ Programmatic dependent launch. GEMM1 needs the record to pick its experts, so
+-all its warps wait for the kernel before it first; it then triggers its
+-dependents at once. GEMM2 never waits for the GEMM1 grid. It reads the record
++all its warps wait for the kernel before it first; it triggers its dependents
++later (below). GEMM2 never waits for the GEMM1 grid. It reads the record
+ without waiting (the record comes from the kernel before GEMM1, and GEMM1
+ triggers only after its own wait for that kernel). Its CTAs take the SMs that
+ GEMM1's CTAs leave (on Blackwell one CTA of either fills an SM's shared
+@@ -89,6 +89,12 @@ GEMM1 item's epilogue, after which GEMM1 reads and writes no global memory
+ fence precedes the trigger); so a kernel that waits for GEMM2 also sees
+ GEMM1's work done.
+ 
++GEMM1's A load warp triggers after the CTA's `GEMM1_TRIGGER_K_TILE`-th k
++tile, counted over its items; a CTA with fewer exits without triggering. GEMM2
++can launch only once every GEMM1 CTA has triggered or exited, so other streams'
++kernels that are ready earlier (the shared expert's down_proj) take the SMs
++GEMM1 leaves first. GEMM1 waits on nothing GEMM2 does, so it always completes.
++
+ The weights are those vLLM prepares for the TRT-LLM-gen backend, whose rows are
+ shuffled for 128-row epilogue tiles: in each block of 32, shuffled row
+ `s0 + 8 * s1` (`s0 < 8`, `s1 < 4`) holds row `4 * s0 + s1`. Their
+@@ -136,6 +142,8 @@ TILE = 8  # token rows per tile
+ TMEM_COLUMNS = 128
+ # L2 eviction priority of the streamed weights: evict first.
+ EVICT_FIRST = 0x12F0000000000000
++# A GEMM1 CTA lets GEMM2 launch after issuing this many k tiles of its items.
++GEMM1_TRIGGER_K_TILE = 21
+ 
+ 
+ def tile_scale_bytes(k: int) -> int:
+@@ -161,9 +169,9 @@ class RoutedExpertGemm:
+     # loading B tiles with TMA.
+     gather_b = False
+     # GEMM1 counts each token tile's finished items in the record's ready
+-    # words and triggers its dependents right after its wait; GEMM2 waits,
+-    # item by item, for its tile's count to reach ``ready_target`` (GEMM1's
+-    # m tiles) instead of for the GEMM1 grid (module docstring).
++    # words and triggers its dependents after ``GEMM1_TRIGGER_K_TILE`` k tiles;
++    # GEMM2 waits, item by item, for its tile's count to reach ``ready_target``
++    # (GEMM1's m tiles) instead of for the GEMM1 grid (module docstring).
+     signal_ready = False
+     ready_target = 0
+     # Operand types, which a subclass's ``__call__`` sets.
+@@ -499,8 +507,8 @@ class RoutedExpertGemm:
+         if bid < total:
+             count = (total - 1 - bid) // grid + 1
+         if cutlass.const_expr(self.signal_ready):
+-            # Every warp has read the tile count before warp 0 triggers
+-            # GEMM2, which may finish before a CTA without items exits.
++            # Every warp reads the tile count before warp 0 triggers GEMM2
++            # (module docstring).
+             cute.arch.barrier()
+ 
+         thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
+@@ -531,11 +539,6 @@ class RoutedExpertGemm:
+             )
+             tAsSFA = cute.filter_zeros(tAsSFA)
+             tAgSFA = cute.filter_zeros(tAgSFA)
+-            if cutlass.const_expr(self.signal_ready):
+-                # A release fence first, so that GEMM2's start synchronizes
+-                # with the record (and its zeroed ready words) GEMM1 waited for.
+-                cute.arch.fence_acq_rel_gpu()
+-                cute.arch.griddepcontrol_launch_dependents()
+             policy = Int64(EVICT_FIRST)
+             state = make_pipeline_state(PipelineUserType.Producer, AB_Stage)
+             for i in cutlass.range(count, unroll=1):
+@@ -566,6 +569,13 @@ class RoutedExpertGemm:
+                         cache_policy=policy,
+                     )
+                     state.advance()
++                    if cutlass.const_expr(self.signal_ready):  # noqa: SIM102
++                        if i * self.k_tiles + k_tile == GEMM1_TRIGGER_K_TILE - 1:
++                            # A release fence first, so that GEMM2's start
++                            # synchronizes with the record (and its zeroed
++                            # ready words) GEMM1 waited for.
++                            cute.arch.fence_acq_rel_gpu()
++                            cute.arch.griddepcontrol_launch_dependents()
+             if cutlass.const_expr(not self.signal_ready):
+                 cute.arch.griddepcontrol_launch_dependents()
+             # Keep shared memory alive until the MMA warp releases every stage.
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/step.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/step.py
+index 5feebca..6ee544c 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/step.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/step.py
+@@ -19,7 +19,7 @@ kernel, above that on `_forward_impl`. Either way their output stays
+ TP-partial for the next boundary, though their stock layers reduce it.
+ """
+ 
+-from collections.abc import Generator
++from collections.abc import Callable, Generator
+ from contextlib import contextmanager
+ from typing import TYPE_CHECKING
+ 
+@@ -36,10 +36,13 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
+ )
+ from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
++    SharedExperts,
+     SharedExpertsOrder,
+ )
++from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
++from vllm.models.deepseek_v41.common.ops.query_quant import can_fuse_query_quant
+ 
+-from .routed_expert_gemm import RoutedExpertGemm, front_applies, padding_mask
++from .routed_expert_gemm import MAX_ROWS, RoutedExpertGemm, front_applies, padding_mask
+ 
+ if TYPE_CHECKING:
+     from ...model import DeepseekV4MoE
+@@ -104,18 +107,40 @@ class MoEStep:
+         # The low-batch GEMMs leave the top-k reduction open too, for the next
+         # boundary or the finalize kernel.
+         self.gemm = gemm if self.deferrable or finalize else None
++        shared = self.runner._shared_experts
++        # The boundary before the MoE also writes its input as MXFP8, which the
++        # shared expert's gate_up reads on its stream.
++        self.mxfp8_input = (
++            self.deferrable
++            and self.gemm is not None
++            and shared is not None
++            and shared._stream is not None
++            and can_fuse_query_quant([shared._layer.gate_up_proj])
++        )
++
++    def takes_mxfp8_input(self, rows: int) -> bool:
++        """Whether `run` reads a `rows`-row input as MXFP8 too: only the
++        low-batch routed GEMMs' path does, where the shared expert's
++        `gate_up` overlaps them on its stream."""
++        return self.mxfp8_input and rows <= MAX_ROWS
+ 
+     def run(
+-        self, x: torch.Tensor, input_ids: torch.Tensor | None, step: "DecodeStep"
++        self,
++        x: torch.Tensor,
++        input_ids: torch.Tensor | None,
++        step: "DecodeStep",
++        quant: QuantizedActivation | None = None,
+     ) -> torch.Tensor | MoEOutput:
+-        """The layer's TP-partial output, unfinalized where it can defer."""
++        """The layer's TP-partial output, unfinalized where it can defer;
++        `quant`, the same input as MXFP8, feeds the shared expert's
++        `gate_up` (`mxfp8_input`)."""
+         if self.finalize:
+             return self._run_finalized(x, input_ids, step)
+         if not self.deferrable:
+             return self.ffn(x, input_ids, None)
+         gemm = self.gemm
+         if gemm is not None and gemm.accepts(x, self.runner):
+-            routed, shared_output = self._forward_low_batch(gemm, x, input_ids)
++            routed, shared_output = self._forward_low_batch(gemm, x, input_ids, quant)
+             return MoEOutput(routed=routed, shared_output=shared_output)
+         # The runner's custom op returns tensors only, so run its body directly.
+         with deferred_finalize(self.runner.moe_config, x.shape[0]):
+@@ -150,16 +175,23 @@ class MoEStep:
+         gemm: RoutedExpertGemm,
+         hidden_states: torch.Tensor,
+         input_ids: torch.Tensor | None,
++        quant: QuantizedActivation | None = None,
+     ) -> tuple[UnfinalizedMoEOutput, torch.Tensor]:
+         """The runner's `_forward_impl` with the routed experts on the
+         low-batch GEMMs; the gate and the shared experts run as the runner runs
+-        them. Returns the unfinalized routed output and the shared output."""
++        them, but the shared experts' stream forks before the router GEMM and
++        their kernels are captured after it, so that the router GEMM follows the
++        boundary's fused kernel in the PDL chain. `quant` (the input as MXFP8)
++        feeds the shared `gate_up`. Returns the unfinalized routed output and
++        the shared output."""
+         runner = self.runner
+         shared = runner._shared_experts
+         assert shared is not None
+         runner.routed_experts._ensure_moe_quant_config_init()
+-        overlapping = shared.maybe_forward_async(hidden_states)
++        launch = _fork_shared_experts(shared, hidden_states, quant)
+         router_logits, _ = runner.gate(hidden_states)
++        if launch is not None:
++            launch()
+         runner._maybe_apply_shared_experts(hidden_states, SharedExpertsOrder.NO_OVERLAP)
+         if front_applies(gemm, runner):
+             # The router's padding mask, as select_experts applies it.
+@@ -178,7 +210,38 @@ class MoEStep:
+             )
+             routing = gemm.route(hidden_states, topk_ids, topk_weights)
+         routed = gemm.gemms(routing)
+-        if overlapping:
++        if launch is not None:
+             shared.wait()
+         # Read once: the property hands the output over and clears it.
+         return routed, shared.output
++
++
++def _fork_shared_experts(
++    shared: SharedExperts,
++    x: torch.Tensor,
++    quant: QuantizedActivation | None,
++) -> Callable[[], None] | None:
++    """`SharedExperts.maybe_forward_async` in two halves: the shared-expert
++    stream forks from the current one now, and the returned call enqueues the
++    expert on it, on `quant` (`x` as MXFP8) when given. None where the
++    runner does not overlap the shared expert."""
++    if (
++        shared._determine_shared_experts_order(x)
++        != SharedExpertsOrder.MULTI_STREAM_OVERLAPPED
++    ):
++        return None
++    stream = shared._stream
++    assert stream is not None
++    idx = shared._output_idx
++    assert shared._output[idx] is None
++    ready = shared._input_ready_event[idx]
++    ready.record(torch.cuda.current_stream())
++    layer_input = x if quant is None else quant
++
++    def launch() -> None:
++        with torch.cuda.stream(stream):
++            ready.wait(stream)
++            shared._output[idx] = shared._layer(layer_input)
++            shared._output_ready_event[idx].record(stream)
++
++    return launch
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py
+index 3f955a8..2121fe1 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py
+@@ -51,7 +51,11 @@ from .. import (
+     uses_checked_flashinfer,
+ )
+ from ..attention.indexer import CandidateOverlap
+-from ..attention.sparse_mla import SparseIndexTables, SparseMlaDecode
++from ..attention.sparse_mla import (
++    SparseIndexTables,
++    SparseMlaDecode,
++    SparseMlaPrefetch,
++)
+ from ..attention.step import AttentionStep
+ from ..boundary.boundary import Boundaries, BoundaryState
+ from ..engram.prefetch import EngramPrefetch
+@@ -242,6 +246,9 @@ class SpecializedDecode:
+         )
+         gemms = build_routed_expert_gemms([layer.ffn.experts for layer in layers])
+         quantize = self.all_reduce.quantize_layer_input
++        # The attention steps' side stream for the KV insert.
++        kv_stream = torch.cuda.Stream()
++        self.prefetch = SparseMlaPrefetch(self.tables)
+         self.plans = [
+             LayerPlan(
+                 layer_id=layer_id,
+@@ -255,6 +262,8 @@ class SpecializedDecode:
+                     source=self.candidates if attn is source else None,
+                     consumer=self.candidates if attn in consumers else None,
+                     all_gather=self.all_gather,
++                    kv_stream=kv_stream,
++                    prefetch=self.prefetch,
+                 ),
+                 moe=MoEStep(layer.ffn, gemm, FUSED_MHC_MAX_ROWS),
+                 engram=layer.engram,
+@@ -356,8 +365,14 @@ class SpecializedDecode:
+                         aux[plan.layer_id] = layer_aux
+                 state.pending = plan.attention.run(layer_input, quant, positions, step)
+                 bound.join()
+-                state, ffn_input, _, _ = bound.sublayer(layer, True, state)
+-                state.pending = plan.moe.run(ffn_input, input_ids, step)
++                state, ffn_input, ffn_quant, _ = bound.sublayer(
++                    layer,
++                    True,
++                    state,
++                    quantize=self.all_reduce.quantize_layer_input
++                    and plan.moe.takes_mxfp8_input(state.residual.shape[0]),
++                )
++                state.pending = plan.moe.run(ffn_input, input_ids, step, ffn_quant)
+                 bound.join()
+             assert state is not None
+             streams = bound.post_only(state)
+@@ -373,6 +388,7 @@ class SpecializedDecode:
+     def _join_side_work(self, error: bool = False) -> None:
+         """Make the current stream wait for the side streams' pending work."""
+         self.tables.join()
++        self.prefetch.join()
+         if self.candidates is not None:
+             self.candidates.join()
+         self.engram.join()
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py
+index 3152308..e5fa8c3 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py
+@@ -22,7 +22,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+ 
+ from ...ops.o_proj import precompile_dsv41_o_proj_early_trigger
+ from .. import FUSED_MHC_MAX_ROWS, LOW_BATCH_MAX_ROWS, WIDE_LOW_LATENCY_MAX_ROWS
+-from ..attention import decode_topk_cute, sparse_mla_cute
++from ..attention import decode_topk_cute, sparse_mla_cute, sparse_topk_small
+ from ..attention.aux_projections import warmup_aux_projection_gemms
+ from ..attention.mxfp8 import (
+     compile_pinned,
+@@ -84,8 +84,9 @@ def warm_up(
+         device = torch.accelerator.current_device_index()
+         for has_sinks in {step.attn.attn_sink is not None for step in steps}:
+             sparse_mla_cute.precompile(device, has_sinks)
+-        for width, k, block_mode in _decode_topk_variants(steps):
+-            decode_topk_cute.precompile(device, width, k, block_mode)
++        for width, k, block_mode, pdl in _decode_topk_variants(steps):
++            decode_topk_cute.precompile(device, width, k, block_mode, pdl)
++        sparse_topk_small.build(device)
+         # The fused WO-A variant the steps' o_proj launches (early_trigger);
+         # one layer per shape compiles every layer's kernels.
+         for attn in {
+@@ -97,17 +98,22 @@ def warm_up(
+         _warm_up_mhc(decode, vllm_config, rows)
+ 
+ 
+-def _decode_topk_variants(steps: list[AttentionStep]) -> set[tuple[int, int, bool]]:
+-    """(logits width, k, block mode) of every `decode_topk` call the dense
+-    indexers can make: the paged MQA logits are `max_model_len` wide."""
+-    variants: set[tuple[int, int, bool]] = set()
++def _decode_topk_variants(
++    steps: list[AttentionStep],
++) -> set[tuple[int, int, bool, bool]]:
++    """(logits width, k, block mode, PDL) of every `decode_topk` call the
++    dense indexers can make: the paged MQA logits are `max_model_len` wide."""
++    variants: set[tuple[int, int, bool, bool]] = set()
+     for step in steps:
+         op = None if step.attn.indexer is None else step.attn.indexer.indexer_op
+         if not isinstance(op, SparseAttnIndexer) or op.topk_backend != "auto":
+             continue
+-        variants.add((op.max_model_len, op.topk_tokens, False))
++        variants.add((op.max_model_len, op.topk_tokens, False, True))
+         if op.candidate_blocks is not None and op.candidate_block_size == 8:
+-            variants.add((op.max_model_len, op.candidate_blocks.shape[1], True))
++            k = op.candidate_blocks.shape[1]
++            variants.add((op.max_model_len, k, True, True))
++            # The selection deferred to the candidate stream runs without PDL.
++            variants.add((op.max_model_len, k, True, False))
+     return variants
+ 
+ 
