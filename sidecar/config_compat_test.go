@@ -48,9 +48,16 @@ func TestStagedTinfoilConfigPassesGen2SidecarLaunchAndPolicy(t *testing.T) {
 	if err := policy.CheckLaunch(child, envSlice); err != nil {
 		t.Fatalf("staged tinfoil-config.json refused by policy.CheckLaunch: %v", err)
 	}
+	wantDP := 4
+	for i := 0; i+1 < len(child); i++ {
+		if child[i] == "--tensor-parallel-size" && child[i+1] == "4" {
+			wantDP = 1
+			break
+		}
+	}
 	dpSize, err := policy.DataParallelSize(child)
-	if err != nil || dpSize != 4 {
-		t.Fatalf("DataParallelSize = (%d, %v), want (4, nil)", dpSize, err)
+	if err != nil || dpSize != wantDP {
+		t.Fatalf("DataParallelSize = (%d, %v), want (%d, nil)", dpSize, err, wantDP)
 	}
 	auth, err := selectAuth(func(name string) string { return envMap[name] })
 	if err != nil || !auth.enabled {
@@ -60,7 +67,7 @@ func TestStagedTinfoilConfigPassesGen2SidecarLaunchAndPolicy(t *testing.T) {
 		model:  servedModelName(child),
 		dpSize: dpSize,
 	})
-	if err != nil || !pol.enabled || pol.countOnly || pol.dpSize != 4 {
+	if err != nil || !pol.enabled || pol.countOnly || pol.dpSize != wantDP {
 		t.Fatalf("selectPolicy failed: (%+v, %v)", pol, err)
 	}
 	if pol.admit["/v1/chat/completions"] == nil {
