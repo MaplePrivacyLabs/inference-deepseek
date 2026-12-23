@@ -638,8 +638,139 @@ def _run_worker_main() -> None:
     dist.destroy_process_group()
 
 
+def _run_diag_serve(serve_args: list[str]) -> None:
+    """R&D startup log capture wrapper.
+
+    Binds 0.0.0.0:8001 serving:
+      - GET /health  -> 200 ok
+      - GET /metrics -> JSON with child status, elapsed_s, sidecar health, and
+                        log_head / log_tail, gated by constant-time METRICS_API_KEY
+    while launching `/opt/tinfoil/launch.py` on port 8002 (SIDECAR_LISTEN=8002)
+    with the exact production Gen-2 sidecar + single-use + vLLM command line.
+    """
+    import urllib.request
+
+    metrics_key = os.environ.get("METRICS_API_KEY", "")
+    if not metrics_key:
+        print("cc_p2p_probe --diag-serve: METRICS_API_KEY missing", file=sys.stderr, flush=True)
+        sys.exit(2)
+
+    diag_log = Path("/tmp/diag_serve.log")
+    diag_state: dict[str, Any] = {
+        "mode": "diag_serve",
+        "status": "starting",
+        "started_at": time.time(),
+        "args": serve_args,
+        "returncode": None,
+        "child_pid": None,
+    }
+
+    child_env = dict(os.environ)
+    child_env["SIDECAR_LISTEN"] = "8002"
+    child_env["PYTHONUNBUFFERED"] = "1"
+    # Replace --port 8001 with --port 8002 if present
+    rewritten: list[str] = []
+    i = 0
+    while i < len(serve_args):
+        if serve_args[i] == "--port" and i + 1 < len(serve_args):
+            rewritten.extend(["--port", "8002"])
+            i += 2
+        else:
+            rewritten.append(serve_args[i])
+            i += 1
+    cmd = [sys.executable, "-I", "/opt/tinfoil/launch.py", *rewritten]
+
+    def _runner() -> None:
+        t0 = time.time()
+        diag_state["status"] = "running"
+        diag_state["cmd"] = cmd
+        try:
+            with diag_log.open("wb") as logf:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=child_env,
+                    stdout=logf,
+                    stderr=subprocess.STDOUT,
+                )
+                diag_state["child_pid"] = proc.pid
+                rc = proc.wait()
+            diag_state["returncode"] = rc
+            diag_state["status"] = "exited_ok" if rc == 0 else "exited_error"
+            diag_state["elapsed_s"] = round(time.time() - t0, 3)
+        except Exception as exc:
+            diag_state["status"] = "spawn_error"
+            diag_state["error"] = repr(exc)
+            diag_state["traceback"] = traceback.format_exc()
+            diag_state["elapsed_s"] = round(time.time() - t0, 3)
+
+    threading.Thread(target=_runner, daemon=True).start()
+    expected_auth = f"Bearer {metrics_key}".encode("utf-8")
+
+    class DiagHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                body = b"ok\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/metrics":
+                auth = self.headers.get("Authorization", "").encode("utf-8")
+                if not hmac.compare_digest(auth, expected_auth):
+                    body = b'{"error":"unauthorized"}\n'
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                payload = dict(diag_state)
+                payload["now"] = time.time()
+                payload["uptime_s"] = round(payload["now"] - diag_state["started_at"], 2)
+                try:
+                    with urllib.request.urlopen("http://127.0.0.1:8002/health", timeout=1.5) as resp:
+                        payload["sidecar_health_code"] = resp.status
+                        payload["sidecar_health_body"] = resp.read(256).decode("utf-8", errors="replace")
+                except Exception as exc:
+                    payload["sidecar_health_code"] = None
+                    payload["sidecar_health_err"] = str(exc)[:200]
+                if diag_log.is_file():
+                    raw = diag_log.read_bytes()
+                    payload["log_bytes"] = len(raw)
+                    payload["log_head"] = raw[:12000].decode("utf-8", errors="replace")
+                    payload["log_tail"] = raw[-40000:].decode("utf-8", errors="replace")
+                body = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            body = b'{"error":"not_found"}\n'
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("0.0.0.0", 8001), DiagHandler)
+    print("cc_p2p_probe --diag-serve: listening on 0.0.0.0:8001", flush=True)
+    server.serve_forever()
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--worker":
         _run_worker_main()
+    elif len(sys.argv) > 1 and sys.argv[1] == "--diag-serve":
+        _run_diag_serve(sys.argv[2:])
     else:
         _run_coordinator()

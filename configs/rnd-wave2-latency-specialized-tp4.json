@@ -14,7 +14,7 @@
   "containers": [
     {
       "name": "deepseek-v4-1-flash-1214",
-      "image": "ghcr.io/mapleprivacylabs/inference-deepseek@sha256:7758313025298bf9e61ce90eeeff4d300f8c9fdb812ee8499b5b50e785e7833c",
+      "image": "ghcr.io/mapleprivacylabs/inference-deepseek@sha256:bb8b09577c10460b75bf9ef8febabd1b013e5e96bb72911a3d2069965144e6cb",
       "runtime": "nvidia",
       "read_only": true,
       "gpus": "all",
@@ -64,6 +64,12 @@
         },
         {
           "VLLM_DSV41_UNICAST_P2P_MHC": "1"
+        },
+        {
+          "VLLM_DSV41_BT_MIN_ROWS": "12"
+        },
+        {
+          "VLLM_DSV41_BT_MIN_FINALIZE_ROWS": "12"
         },
         {
           "VLLM_ENGINE_READY_TIMEOUT_S": "3600"
@@ -185,6 +191,7 @@
         "--allowed-media-domains",
         "disabled.invalid",
         "--disable-custom-all-reduce",
+        "--enable-flashinfer-autotune",
         "--max-model-len",
         "1048576",
         "--max-num-seqs",
@@ -202,10 +209,8 @@
         "--attention-config",
         "{\"indexer_kv_dtype\":\"mxfp4\",\"indexer_sparse_logits\":true}",
         "--kernel-config",
-        "{\"enable_flashinfer_autotune\":true,\"enable_jit_warmup\":true,\"sparse_indexer_topk_backend\":\"deep_select\"}",
+        "{\"sparse_indexer_topk_backend\":\"auto\"}",
         "--async-scheduling",
-        "--async-scheduling-depth",
-        "4",
         "--additional-config",
         "{\"decode_backend\":\"latency_specialized\",\"dspark_fused_markov\":true}",
         "--long-prefill-token-threshold",
