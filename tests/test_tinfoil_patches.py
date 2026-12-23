@@ -39,6 +39,7 @@ ACTIVE_VLLM_PATCHES = (
     "0200-cc-unicast-p2p-specialized-decode.patch",
     "0210-upstream-64364-tp4-c1-specialized-decode.patch",
     "0211-upstream-64701-mrv2-output-copy-gather-trim.patch",
+    "0212-wave3-fast-concurrency-and-fastboot.patch",
 )
 
 ACTIVE_FLASHINFER_PATCHES = (

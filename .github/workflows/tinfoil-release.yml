@@ -173,9 +173,14 @@ jobs:
               "Image: \`ghcr.io/mapleprivacylabs/inference-deepseek@${DIGEST}\`" \
               "Canonical JSON digest (SEV-SNP HOST_DATA): \`${CANON_SHA}\`" \
               "Provenance: \`${GITHUB_REPOSITORY}\` (id \`${REPO_ID}\`) workflow \`tinfoil-release.yml\` @ \`${REF}\` (\`${COMMIT}\`)")"
+            EXTRA_RELEASE_FLAGS=()
+            if [[ "$REF_NAME" == *-* ]]; then
+              EXTRA_RELEASE_FLAGS+=(--prerelease --latest=false)
+            fi
             gh release create "$REF_NAME" \
               "$OUT_CFG" \
               "$OUT_CANON" \
               --title "$REF_NAME" \
-              --notes "$RELEASE_NOTES"
+              --notes "$RELEASE_NOTES" \
+              "${EXTRA_RELEASE_FLAGS[@]}"
           fi

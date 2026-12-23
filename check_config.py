@@ -132,7 +132,6 @@ REQUIRED_ENV = {
     "OMP_NUM_THREADS": "1",
     "VLLM_MAX_IMAGE_PIXELS": "13107200",
     "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES": "209715200",
-    "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": "1",
     # Track 2 hardenings (patch 0015 grammar budgets + n-sequence cap)
     "VLLM_STRUCTURED_OUTPUT_STEP_SECONDS": "0.5",
     "VLLM_STRUCTURED_OUTPUT_MEAN_SECONDS": "0.05",
@@ -153,6 +152,16 @@ REQUIRED_ENV = {
     "FLASHINFER_WORKSPACE_BASE": "/home/model/.cache/flashinfer",
     "NUMBA_CACHE_DIR": "/home/model/.cache/numba",
     "DG_JIT_CACHE_DIR": "/home/model/.cache/deep_gemm",
+}
+
+DEP4_REQUIRED_ENV = {
+    "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": "1",
+}
+
+FAST_TP4_REQUIRED_ENV = {
+    "VLLM_DSV41_UNICAST_P2P_MHC": "1",
+    "VLLM_DSV41_BT_MIN_ROWS": "12",
+    "VLLM_DSV41_BT_MIN_FINALIZE_ROWS": "12",
 }
 
 OPTIONAL_ALLOWED_ENV_KEYS = {
@@ -431,17 +440,6 @@ def check(
             raise ValueError(f"Env value for {key!r} must be a string")
         env_map[key] = val
 
-    missing_or_wrong = {
-        k: (REQUIRED_ENV[k], env_map.get(k))
-        for k in REQUIRED_ENV
-        if env_map.get(k) != REQUIRED_ENV[k]
-    }
-    extra_env = set(env_map.keys()) - set(REQUIRED_ENV.keys()) - OPTIONAL_ALLOWED_ENV_KEYS
-    if missing_or_wrong or extra_env:
-        raise ValueError(
-            f"Env invariant violation: wrong/missing={missing_or_wrong!r}, unexpected={sorted(extra_env)!r}"
-        )
-
     command = container.get("command")
     if not isinstance(command, list) or not command:
         raise ValueError("Container command must be a non-empty list")
@@ -455,35 +453,48 @@ def check(
     if model_path != expected_model_path:
         raise ValueError(f"Positional model path must be {expected_model_path!r}, got {model_path!r}")
 
-    expected_flags = {
+    tp_size = _require_single_flag(flags, "--tensor-parallel-size")
+    if tp_size == "1":
+        mode_required_env = DEP4_REQUIRED_ENV
+    elif tp_size == "4":
+        mode_required_env = FAST_TP4_REQUIRED_ENV
+    else:
+        raise ValueError(f"Expected --tensor-parallel-size '1' (DEP4) or '4' (Fast TP4), got {tp_size!r}")
+
+    required_env = {**REQUIRED_ENV, **mode_required_env}
+    missing_or_wrong = {
+        k: (required_env[k], env_map.get(k))
+        for k in required_env
+        if env_map.get(k) != required_env[k]
+    }
+    extra_env = set(env_map.keys()) - set(required_env.keys()) - OPTIONAL_ALLOWED_ENV_KEYS
+    if missing_or_wrong or extra_env:
+        raise ValueError(
+            f"Env invariant violation: wrong/missing={missing_or_wrong!r}, unexpected={sorted(extra_env)!r}"
+        )
+
+    common_flags = {
         "--served-model-name": SERVED_MODEL_NAME,
         "--tokenizer-mode": "deepseek_v41",
-        "--tensor-parallel-size": "1",
-        "--data-parallel-size": "4",
-        "--all2all-backend": "allgather_reducescatter",
         "--safetensors-load-strategy": "prefetch",
-        "--attention-backend": "FLASHMLA_MEGA_ATTN_DSV41",
-        "--kv-cache-dtype": "nvfp4_ds_mla",
         "--mm-encoder-tp-mode": "data",
         "--tool-call-parser": "deepseek_v41",
         "--reasoning-parser": "deepseek_v41",
         "--scheduling-policy": "priority",
         "--allowed-media-domains": "disabled.invalid",
         "--max-model-len": "1048576",
-        "--max-num-seqs": "128",
         "--max-num-batched-tokens": "8192",
         "--prefill-schedule-interval": "4",
         "--gpu-memory-utilization": "0.92",
         "--long-prefill-token-threshold": "4096",
         "--port": "8001",
     }
-    for flag, want in expected_flags.items():
+    for flag, want in common_flags.items():
         actual = _require_single_flag(flags, flag)
         if actual != want:
             raise ValueError(f"Expected {flag} {want!r}, got {actual!r}")
 
-    required_booleans = {
-        "--enable-expert-parallel",
+    common_booleans = {
         "--enable-auto-tool-choice",
         "--enable-force-include-usage",
         "--enable-prompt-tokens-details",
@@ -492,14 +503,9 @@ def check(
         "--no-enable-flashinfer-autotune",
         "--async-scheduling",
     }
-    if required_booleans - booleans:
-        raise ValueError(f"Missing required boolean flags: {sorted(required_booleans - booleans)}")
+    if common_booleans - booleans:
+        raise ValueError(f"Missing required boolean flags: {sorted(common_booleans - booleans)}")
 
-    if json.loads(_require_single_flag(flags, "--engram-config")) != {
-        "cpu_offload": False,
-        "embedding_across_dp": True,
-    }:
-        raise ValueError("Invalid --engram-config for DEP4 CC")
     if json.loads(_require_single_flag(flags, "--reasoning-effort-map")) != {
         "minimal": "low",
         "medium": "high",
@@ -518,15 +524,6 @@ def check(
         "indexer_sparse_logits": True,
     }:
         raise ValueError("Invalid --attention-config")
-    if json.loads(_require_single_flag(flags, "--kernel-config")) != {
-        "moe_backend": "deep_gemm_mega_moe",
-        "sparse_indexer_topk_backend": "deep_select",
-    }:
-        raise ValueError("Invalid --kernel-config")
-    if json.loads(_require_single_flag(flags, "--additional-config")) != {
-        "dspark_fused_markov": True,
-    }:
-        raise ValueError("Invalid --additional-config")
     comp_cfg = json.loads(_require_single_flag(flags, "--compilation-config"))
     if comp_cfg.get("mode") != 0 or comp_cfg.get("pass_config", {}).get("fuse_allreduce_rms") is not False:
         raise ValueError("Invalid --compilation-config under CC")
@@ -538,7 +535,64 @@ def check(
         "rejection_sample_method": "block",
         "enable_adaptive_verification": False,
     }:
-        raise ValueError(f"Invalid --speculative-config for DEP4: {spec_cfg!r}")
+        raise ValueError(f"Invalid --speculative-config: {spec_cfg!r}")
+
+    if tp_size == "1":
+        dep4_flags = {
+            "--data-parallel-size": "4",
+            "--all2all-backend": "allgather_reducescatter",
+            "--attention-backend": "FLASHMLA_MEGA_ATTN_DSV41",
+            "--kv-cache-dtype": "nvfp4_ds_mla",
+            "--max-num-seqs": "128",
+        }
+        for flag, want in dep4_flags.items():
+            actual = _require_single_flag(flags, flag)
+            if actual != want:
+                raise ValueError(f"Expected {flag} {want!r}, got {actual!r}")
+        if "--enable-expert-parallel" not in booleans:
+            raise ValueError("DEP4 config must enable --enable-expert-parallel")
+        if json.loads(_require_single_flag(flags, "--engram-config")) != {
+            "cpu_offload": False,
+            "embedding_across_dp": True,
+        }:
+            raise ValueError("Invalid --engram-config for DEP4 CC")
+        if json.loads(_require_single_flag(flags, "--kernel-config")) != {
+            "moe_backend": "deep_gemm_mega_moe",
+            "sparse_indexer_topk_backend": "deep_select",
+        }:
+            raise ValueError("Invalid --kernel-config for DEP4")
+        if json.loads(_require_single_flag(flags, "--additional-config")) != {
+            "dspark_fused_markov": True,
+        }:
+            raise ValueError("Invalid --additional-config for DEP4")
+    else:
+        if "--data-parallel-size" in flags or "--enable-expert-parallel" in booleans:
+            raise ValueError("Fast TP4 config must not enable data-parallel or expert-parallel")
+        fast_flags = {
+            "--attention-backend": "FLASHINFER_MLA_SPARSE_DSV41",
+            "--kv-cache-dtype": "fp8",
+            "--async-scheduling-depth": "4",
+        }
+        for flag, want in fast_flags.items():
+            actual = _require_single_flag(flags, flag)
+            if actual != want:
+                raise ValueError(f"Expected {flag} {want!r}, got {actual!r}")
+        max_num_seqs = _require_single_flag(flags, "--max-num-seqs")
+        if max_num_seqs not in {"4", "6", "8", "16", "32"}:
+            raise ValueError(f"Unexpected Fast TP4 --max-num-seqs: {max_num_seqs!r}")
+        if json.loads(_require_single_flag(flags, "--engram-config")) != {"cpu_offload": False}:
+            raise ValueError("Invalid --engram-config for Fast TP4 CC")
+        if json.loads(_require_single_flag(flags, "--kernel-config")) != {
+            "sparse_indexer_topk_backend": "auto",
+        }:
+            raise ValueError("Invalid --kernel-config for Fast TP4")
+        if json.loads(_require_single_flag(flags, "--additional-config")) != {
+            "decode_backend": "latency_specialized",
+            "dspark_fused_markov": True,
+        }:
+            raise ValueError("Invalid --additional-config for Fast TP4")
+        if comp_cfg.get("cudagraph_mode") != "FULL_AND_PIECEWISE":
+            raise ValueError("Fast TP4 --compilation-config must use FULL_AND_PIECEWISE")
 
     shim = doc["shim"]
     if shim != {
