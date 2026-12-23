@@ -262,6 +262,7 @@ def _run_worker_main() -> None:
             report["versions"][pkg] = None
 
     # 1. Initialize vLLM distributed TP=4
+    from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed.parallel_state import (
         get_tp_group,
         init_distributed_environment,
@@ -275,7 +276,8 @@ def _run_worker_main() -> None:
         local_rank=local_rank,
         backend="nccl",
     )
-    initialize_model_parallel(tensor_model_parallel_size=world_size)
+    with set_current_vllm_config(VllmConfig()):
+        initialize_model_parallel(tensor_model_parallel_size=world_size)
     tp = get_tp_group()
 
     # 2. Device & P2P probe
@@ -486,7 +488,7 @@ def _run_worker_main() -> None:
             DSparkShardedMarkovSampler,
         )
 
-        vocab = 157184  # divisible by 64 (16*4)
+        vocab = 129280  # exact DeepSeek-V4.1-Flash-1214 vocab (divisible by 64, <= 131071)
         steps = 5
         torch.manual_seed(42)
         embed = torch.randn(vocab, 256, dtype=torch.bfloat16, device=device) * 0.1

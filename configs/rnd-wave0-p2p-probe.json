@@ -6,7 +6,7 @@
   "containers": [
     {
       "name": "deepseek-v4-1-flash-1214",
-      "image": "ghcr.io/mapleprivacylabs/inference-deepseek@sha256:de2be4af9f34a26f60abd1f8132b20f1715e6690d91a49105f0aa9209a5bde95",
+      "image": "ghcr.io/mapleprivacylabs/inference-deepseek@sha256:7758313025298bf9e61ce90eeeff4d300f8c9fdb812ee8499b5b50e785e7833c",
       "runtime": "nvidia",
       "read_only": true,
       "gpus": "all",
