@@ -1,0 +1,118 @@
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py
+index 60aa5a9..464d5c6 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/moe/routed_expert_gemm.py
+@@ -324,7 +324,7 @@ class RoutedExpertGemm:
+             Int32(self.experts),
+             Int32(cta_words(routing.ctas)),
+             Int32(padded_rows),
+-            Int32(_sm_count(self.device_index) - RESERVED_SMS),
++            Int32(_sm_count(self.device_index) - (RESERVED_SMS if routing.x_quant.size(0) < 48 else 4)),
+             current_cu_stream(),
+         )
+         return h_values, h_scales
+@@ -349,7 +349,7 @@ class RoutedExpertGemm:
+             Int32(TILE * routing.ctas),
+             Int32(self.experts),
+             Int32(cta_words(routing.ctas)),
+-            Int32(_sm_count(self.device_index) - RESERVED_SMS),
++            Int32(_sm_count(self.device_index) - (RESERVED_SMS if rows < 48 else 4)),
+             current_cu_stream(),
+         )
+         return UnfinalizedMoEOutput(
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py
+index 2121fe1..bc0879c 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/decode.py
+@@ -74,7 +74,7 @@ DecodeOutput: TypeAlias = torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]
+ # The executor's all-gather takes up to this much a rank, the custom
+ # all-gather's limit at TP4, so the logits gather keeps its sizes: up to 32
+ # FP32 (64 BF16) rows of a 129,280-token vocabulary. Larger ones take NCCL.
+-ALL_GATHER_RANK_BYTES = 4 << 20
++ALL_GATHER_RANK_BYTES = 16 << 20
+ 
+ 
+ class DecodeStep(NamedTuple):
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py
+index d6700b1..dc64f25 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/metadata_graphs.py
+@@ -140,27 +140,29 @@ class AttnMetadataCudaGraphs:
+         narrower tiers build their metadata eagerly.
+         """
+         config = self._vllm_config.compilation_config
+-        query_len = self._decode_query_len
+-        max_reqs = self._vllm_config.get_decode_cudagraph_query_lens(query_len).get(
+-            query_len, 0
++        query_lens = self._vllm_config.get_decode_cudagraph_query_lens(
++            self._decode_query_len
+         )
+-        graph_reqs = [
+-            n
+-            for n, _ in decode_cudagraph_capture_shapes(
+-                config.decode_cudagraph_capture_request_sizes or (),
+-                {query_len: max_reqs},
+-                decode_cudagraph_capture_max_tokens(config),
+-            )
+-        ]
++        shapes = decode_cudagraph_capture_shapes(
++            config.decode_cudagraph_capture_request_sizes or (),
++            query_lens,
++            decode_cudagraph_capture_max_tokens(config),
++        )
++        by_q: dict[int, list[int]] = {}
++        for padded, q in shapes:
++            by_q.setdefault(q, []).append(padded)
+         keys: list[GraphKey] = []
+-        num_reqs = 1
+-        for padded in graph_reqs:
+-            keys += [
+-                (n, padded, n * query_len, padded * query_len)
+-                for n in range(num_reqs, padded + 1)
+-            ]
+-            num_reqs = padded + 1
+-        return keys[::-1]
++        for q in sorted(by_q, reverse=True):
++            num_reqs = 1
++            tier_keys: list[GraphKey] = []
++            for padded in sorted(by_q[q]):
++                tier_keys += [
++                    (n, padded, n * q, padded * q)
++                    for n in range(num_reqs, padded + 1)
++                ]
++                num_reqs = padded + 1
++            keys.extend(tier_keys[::-1])
++        return keys
+ 
+     def can_record(self, attn_groups: list[list[AttentionGroup]]) -> bool:
+         """Whether every metadata builder of `attn_groups` is recordable."""
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py
+index e5fa8c3..3eb7648 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/runtime/warmup.py
+@@ -54,14 +54,18 @@ def warm_up(
+     )
+     rows = min(vllm_config.scheduler_config.max_num_batched_tokens, FUSED_MHC_MAX_ROWS)
+     with torch.inference_mode():
+-        if decode.config.autotune:
+-            with _tuning():
+-                with pinned_tactics():
+-                    for linear in linears:
+-                        run_zeros(linear, LOW_BATCH_MAX_ROWS)
+-                autotune_low_batch_lm_head(decode.lm_head)
++        # Always run the lightweight (~15s) pinned low-batch GEMM and LM-head
++        # tactic selection for specialized_decode even when global FlashInfer
++        # autotune is disabled (--no-enable-flashinfer-autotune), so cold boots
++        # avoid the 25m+ global prefill/MoE sweep while keeping peak decode speed.
++        with _tuning():
++            with pinned_tactics():
++                for linear in linears:
++                    run_zeros(linear, LOW_BATCH_MAX_ROWS)
++            autotune_low_batch_lm_head(decode.lm_head)
++            if decode.config.autotune:
+                 _deferred_moe(decode, vllm_config, rows, tune=True)
+-        else:
++        if not decode.config.autotune:
+             _deferred_moe(decode, vllm_config, rows, tune=False)
+ 
+         for linear in linears:

@@ -1,4 +1,3 @@
-a2513b503825100e03720ceb983365c431fa39d14acdddec7e802f26645324d0  LICENSE
 13c7c5126d6b8726b44a004e8e25b9e5b6804e436b135d50f458b68dbd4bb09e  0008-fail-one-request-on-unusable-multimodal-input.patch
 537d8be45c0ec96d9cb7db33df883b989ffa37ae7fe497ba371d819447f7c3e4  0011-clear-every-newly-allocated-cache-block.patch
 7c604da5b9689c136f8dafdb43230b6e8d11f86d6af05eca6c21ac407dfa5784  0012-encode-each-requests-media-in-a-batch-of-its-own.patch
@@ -20,8 +19,10 @@ ac9c432f4974f9c320918fba6a5aac7c10ec58ee7411f84102a05e6586afefa7  0105-upstream-
 beae5daac8a46852ab2a806b8bbb222dada9b0ef9b197838686b062817473634  0107-upstream-60233-fix-sanitize-message-redos.patch
 cf91b0df2413767c7bc352beadc9170cd85c510a0dcce3aad7e8b06c9825cdf7  0108-upstream-69078-validate-image-file-sizes-before-loading.patch
 b0ebf635bd2d3159d4f8df6d29185459e82ceb187b037103c33627472778cfa9  0109-upstream-69846-harden-decoded-image-size-checks.patch
-78338471ee72604f49553cd6c94681797d980971e6bbae861093005c9201aca0  flashinfer/0007-flashinfer-globaltimer-include.patch
-8607b91383ce68867113228a58cdfc9082fb895cc38e78a64da509748570d521  flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch
-8e3acbc90508ba2546200e9ef7363d21ada59e65290f0c9a66c9e3afb0735846  0200-cc-unicast-p2p-specialized-decode.patch
+905bc0513924779668cc41640dc087e8c48b972f44684a3beaa9f0bc268230d4  0200-cc-unicast-p2p-specialized-decode.patch
 750fd229c0ca066539c432a159ea851d38adf254f75cac711dd45df5c0bf31b0  0210-upstream-64364-tp4-c1-specialized-decode.patch
 b88aff88c5d211493eadbe19d15b00fe06402f28d68a8594af5811fd81a51a97  0211-upstream-64701-mrv2-output-copy-gather-trim.patch
+05371c4c37547b439b4e8c5863206b23c37fa68223df45b2e6cdc88c75cd6351  0212-wave3-fast-concurrency-and-fastboot.patch
+a2513b503825100e03720ceb983365c431fa39d14acdddec7e802f26645324d0  LICENSE
+78338471ee72604f49553cd6c94681797d980971e6bbae861093005c9201aca0  flashinfer/0007-flashinfer-globaltimer-include.patch
+8607b91383ce68867113228a58cdfc9082fb895cc38e78a64da509748570d521  flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch

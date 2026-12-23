@@ -2,6 +2,7 @@ additional-config
 all2all-backend
 allowed-media-domains
 async-scheduling
+async-scheduling-depth
 attention-backend
 attention-config
 chat-template

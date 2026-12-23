@@ -103,7 +103,7 @@ class TinfoilPatchApplier(unittest.TestCase):
             actual_hash = hashlib.sha256(target.read_bytes()).hexdigest()
             self.assertEqual(actual_hash, expected_hash, f"Checksum mismatch for {rel}")
             entries += 1
-        self.assertEqual(entries, 27)
+        self.assertEqual(entries, 28)
 
     def test_all_vendored_patches_parse_cleanly(self):
         for rel in ACTIVE_VLLM_PATCHES:

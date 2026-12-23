@@ -758,40 +758,33 @@ index ce43312..2825194 100644
              )
 diff --git a/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py
 new file mode 100644
-index 0000000..0a29406
+index 0000000..8ac714c
 --- /dev/null
 +++ b/vllm/models/deepseek_v41/nvidia/ops/cute_dsl/p2p_peer.py
-@@ -0,0 +1,813 @@
+@@ -0,0 +1,527 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Peer-accessible GPU buffer allocation for Lamport collectives under
 +Confidential Compute (unicast P2P fallback when NVLink multicast / symm_mem
 +multicast is unavailable).
 +
-+Supports four peer-mapping backends (selectable via `VLLM_DSV41_P2P_BACKEND`):
-+  1. `symm_mem`        - PyTorch symmetric memory (`torch.distributed._symmetric_memory`)
-+  2. `cuda_ipc`        - `cudaMalloc` (2 MiB aligned) + `cudaIpcGetMemHandle` /
-+                         `cudaIpcOpenMemHandle` via `cuda.bindings.runtime`
-+  3. `cuda_vmm_fabric` - CUDA VMM (`cuMemCreate` + `CU_MEM_HANDLE_TYPE_FABRIC`)
-+  4. `cuda_vmm_fd`     - CUDA VMM (`cuMemCreate` + `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`
-+                         exchanged over local AF_UNIX `SCM_RIGHTS` sockets)
++Supports two intra-CVM encrypted NVLink P2P backends (selectable via
++`VLLM_DSV41_P2P_BACKEND`):
++  1. `symm_mem` - PyTorch symmetric memory (`torch.distributed._symmetric_memory`,
++                  POSIX-FD VMM unicast `buffer_ptrs` under Blackwell CC)
++  2. `cuda_ipc` - `cudaMalloc` (2 MiB aligned) + `cudaIpcGetMemHandle` /
++                  `cudaIpcOpenMemHandle` via `cuda.bindings.runtime`
 +
-+When `VLLM_DSV41_P2P_BACKEND` is unset or `"auto"`, backends are attempted in
-+the order above and all TP ranks agree via a collective MIN reduce so ranks
-+never diverge.
++When `VLLM_DSV41_P2P_BACKEND` is unset or `"auto"`, `symm_mem` is tried first
++with collective fallback to `cuda_ipc` so all TP ranks agree and never diverge.
 +"""
 +
 +from __future__ import annotations
 +
-+import array
-+import contextlib
 +import ctypes
 +import math
 +import os
-+import socket
 +import sys
-+import threading
-+import uuid
 +from dataclasses import dataclass
 +from typing import Any
 +
@@ -807,17 +800,11 @@ index 0000000..0a29406
 +_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
 +_CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704
 +
-+# Records the most recent per-backend failure string for diagnostics / probes.
 +LAST_BACKEND_ERRORS: dict[str, str] = {}
 +
 +
 +class _CudaIpcMemHandle(ctypes.Structure):
-+    """Exact 64-byte binary-safe C ABI struct `cudaIpcMemHandle_t`.
-+
-+    IMPORTANT: Uses `c_ubyte * 64` (never `c_char * 64`, which CPython treats
-+    as a NUL-terminated C string and truncates on read / returns a `bytes`
-+    object on attribute access).
-+    """
++    """Exact 64-byte binary-safe C ABI struct `cudaIpcMemHandle_t`."""
 +
 +    _fields_ = [("reserved", ctypes.c_ubyte * _CUDA_IPC_HANDLE_SIZE)]
 +
@@ -988,45 +975,6 @@ index 0000000..0a29406
 +        self.close()
 +
 +
-+class CudaVmmPeerHandle:
-+    """Owns local + imported CUDA VMM physical allocations and VA mappings."""
-+
-+    def __init__(
-+        self,
-+        device_index: int,
-+        padded_bytes: int,
-+        vas: list[int],
-+        alloc_handles: list[Any],
-+    ) -> None:
-+        self._device_index = device_index
-+        self._padded_bytes = padded_bytes
-+        self._vas = vas
-+        self._alloc_handles = alloc_handles
-+        self._closed = False
-+
-+    def close(self) -> None:
-+        if self._closed or sys.is_finalizing():
-+            return
-+        self._closed = True
-+        try:
-+            from cuda.bindings import driver as cu
-+
-+            for va in self._vas:
-+                if va:
-+                    with contextlib.suppress(Exception):
-+                        cu.cuMemUnmap(va, self._padded_bytes)
-+                    with contextlib.suppress(Exception):
-+                        cu.cuMemAddressFree(va, self._padded_bytes)
-+            for h in self._alloc_handles:
-+                with contextlib.suppress(Exception):
-+                    cu.cuMemRelease(h)
-+        except Exception:
-+            pass
-+
-+    def __del__(self) -> None:
-+        self.close()
-+
-+
 +@dataclass
 +class PeerAllocation:
 +    tensor: torch.Tensor
@@ -1091,10 +1039,8 @@ index 0000000..0a29406
 +    import torch.distributed._symmetric_memory as symm_mem
 +
 +    tp = dist.get_world_size(group)
++    rank = dist.get_rank(group)
 +    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-+    if hasattr(symm_mem, "enable_symm_mem_for_group"):
-+        with contextlib.suppress(Exception):
-+            symm_mem.enable_symm_mem_for_group(group.group_name)
 +    tensor = symm_mem.empty(shape, dtype=dtype, device=device)
 +    handle = symm_mem.rendezvous(tensor, group)
 +    multicast_ptr = 0 if force_unicast else int(getattr(handle, "multicast_ptr", 0) or 0)
@@ -1112,7 +1058,14 @@ index 0000000..0a29406
 +            peer_ptrs.append(int(pt.data_ptr()))
 +    if len(peer_ptrs) != tp or not all(p != 0 and p % 16 == 0 for p in peer_ptrs):
 +        raise RuntimeError(f"symm_mem returned invalid peer_ptrs: {peer_ptrs}")
-+    enable_peer_access(dev_idx, tp)
++    if peer_ptrs[rank] != int(tensor.data_ptr()):
++        raise RuntimeError(
++            f"symm_mem local ptr mismatch on rank {rank}: "
++            f"{hex(peer_ptrs[rank])} != {hex(int(tensor.data_ptr()))}"
++        )
++    access = enable_peer_access(dev_idx, tp)
++    if len(access) != tp or not all(access):
++        raise RuntimeError(f"CUDA P2P access unavailable on rank {rank}: {access}")
 +    peers_tensor = torch.tensor(peer_ptrs, dtype=torch.int64, device=device)
 +    backend = "symm_mem_multicast" if multicast_ptr else "symm_mem_unicast"
 +    return PeerAllocation(
@@ -1139,7 +1092,6 @@ index 0000000..0a29406
 +    alloc_bytes = ((nbytes + _CUDA_IPC_ALIGN - 1) // _CUDA_IPC_ALIGN) * _CUDA_IPC_ALIGN
 +    gather_group = cpu_group if cpu_group is not None else group
 +
-+    # Prefer cuda.bindings.runtime (same battle-tested ABI as lamport_workspace.py).
 +    cudart_mod = None
 +    try:
 +        from cuda.bindings import runtime as cudart_mod  # type: ignore[no-redef]
@@ -1255,234 +1207,6 @@ index 0000000..0a29406
 +    )
 +
 +
-+def _cu_call(cu: Any, fn: Any, *args: Any) -> Any:
-+    res = fn(*args)
-+    err = res[0]
-+    if err != cu.CUresult.CUDA_SUCCESS:
-+        raise RuntimeError(f"{fn.__name__} failed: {err}")
-+    return res[1] if len(res) > 1 else None
-+
-+
-+def _exchange_fds_over_unix_sockets(
-+    local_fd: int,
-+    rank: int,
-+    tp: int,
-+    gather_group: dist.ProcessGroup,
-+) -> dict[int, int]:
-+    """Exchange one POSIX file descriptor per rank over temporary AF_UNIX sockets."""
-+    sock_path = f"/tmp/vllm_vmm_p2p_{os.getpid()}_{rank}_{uuid.uuid4().hex[:10]}.sock"
-+    with contextlib.suppress(FileNotFoundError):
-+        os.unlink(sock_path)
-+
-+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-+    srv.bind(sock_path)
-+    os.chmod(sock_path, 0o600)
-+    srv.listen(max(tp * 2, 8))
-+    srv.settimeout(30.0)
-+
-+    serve_errors: list[BaseException] = []
-+
-+    def _serve() -> None:
-+        served = 0
-+        try:
-+            while served < tp - 1:
-+                conn, _ = srv.accept()
-+                try:
-+                    conn.sendmsg(
-+                        [b"F"],
-+                        [
-+                            (
-+                                socket.SOL_SOCKET,
-+                                socket.SCM_RIGHTS,
-+                                array.array("i", [local_fd]),
-+                            )
-+                        ],
-+                    )
-+                finally:
-+                    conn.close()
-+                served += 1
-+        except BaseException as exc:
-+            serve_errors.append(exc)
-+
-+    thread = threading.Thread(target=_serve, daemon=True)
-+    thread.start()
-+
-+    peer_fds: dict[int, int] = {}
-+    try:
-+        all_paths: list[str] = ["" for _ in range(tp)]
-+        dist.all_gather_object(all_paths, sock_path, group=gather_group)
-+
-+        for peer in range(tp):
-+            if peer == rank:
-+                continue
-+            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-+            cli.settimeout(30.0)
-+            try:
-+                cli.connect(all_paths[peer])
-+                _, ancdata, _, _ = cli.recvmsg(
-+                    16, socket.CMSG_SPACE(array.array("i").itemsize)
-+                )
-+            finally:
-+                cli.close()
-+            received: int | None = None
-+            for cmsg_level, cmsg_type, cmsg_data in ancdata:
-+                if (
-+                    cmsg_level == socket.SOL_SOCKET
-+                    and cmsg_type == socket.SCM_RIGHTS
-+                ):
-+                    fds = array.array("i")
-+                    fds.frombytes(
-+                        cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)]
-+                    )
-+                    if fds:
-+                        received = int(fds[0])
-+                        break
-+            if received is None:
-+                raise RuntimeError(
-+                    f"failed to receive SCM_RIGHTS fd from peer {peer}"
-+                )
-+            peer_fds[peer] = received
-+
-+        dist.barrier(group=gather_group)
-+        thread.join(timeout=15.0)
-+        if serve_errors:
-+            raise RuntimeError(f"SCM_RIGHTS server error: {serve_errors[0]}")
-+        return peer_fds
-+    except BaseException:
-+        for fd in peer_fds.values():
-+            with contextlib.suppress(OSError):
-+                os.close(fd)
-+        raise
-+    finally:
-+        with contextlib.suppress(OSError):
-+            srv.close()
-+        with contextlib.suppress(OSError):
-+            os.unlink(sock_path)
-+
-+
-+def _allocate_cuda_vmm(
-+    shape: tuple[int, ...],
-+    dtype: torch.dtype,
-+    device: torch.device,
-+    group: dist.ProcessGroup,
-+    cpu_group: dist.ProcessGroup | None,
-+    *,
-+    handle_kind: str,
-+) -> PeerAllocation:
-+    from cuda.bindings import driver as cu
-+
-+    tp = dist.get_world_size(group)
-+    rank = dist.get_rank(group)
-+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-+    nbytes = _byte_size(shape, dtype)
-+    gather_group = cpu_group if cpu_group is not None else group
-+
-+    torch.cuda.set_device(dev_idx)
-+    if handle_kind == "fabric":
-+        htype = cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-+        backend_name = "cuda_vmm_fabric"
-+    elif handle_kind == "posix_fd":
-+        htype = cu.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-+        backend_name = "cuda_vmm_fd"
-+    else:
-+        raise ValueError(f"Unknown VMM handle_kind: {handle_kind}")
-+
-+    prop = cu.CUmemAllocationProp()
-+    prop.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-+    prop.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-+    prop.location.id = dev_idx
-+    prop.requestedHandleTypes = htype
-+
-+    gran = int(
-+        _cu_call(
-+            cu,
-+            cu.cuMemGetAllocationGranularity,
-+            prop,
-+            cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-+        )
-+    )
-+    padded = ((nbytes + gran - 1) // gran) * gran
-+
-+    alloc_handles: list[Any] = []
-+    vas: list[int] = []
-+    local_fd: int | None = None
-+    try:
-+        local_alloc = _cu_call(cu, cu.cuMemCreate, padded, prop, 0)
-+        alloc_handles.append(local_alloc)
-+
-+        peer_allocs: dict[int, Any] = {rank: local_alloc}
-+        if handle_kind == "fabric":
-+            exported = _cu_call(cu, cu.cuMemExportToShareableHandle, local_alloc, htype, 0)
-+            raw_local = bytes(exported.data)
-+            all_raw: list[bytes] = [b"" for _ in range(tp)]
-+            dist.all_gather_object(all_raw, raw_local, group=gather_group)
-+            for peer in range(tp):
-+                if peer == rank:
-+                    continue
-+                h = _cu_call(cu, cu.cuMemImportFromShareableHandle, all_raw[peer], htype)
-+                alloc_handles.append(h)
-+                peer_allocs[peer] = h
-+        else:
-+            local_fd = int(
-+                _cu_call(cu, cu.cuMemExportToShareableHandle, local_alloc, htype, 0)
-+            )
-+            peer_fds = _exchange_fds_over_unix_sockets(local_fd, rank, tp, gather_group)
-+            try:
-+                for peer, pfd in peer_fds.items():
-+                    h = _cu_call(cu, cu.cuMemImportFromShareableHandle, pfd, htype)
-+                    alloc_handles.append(h)
-+                    peer_allocs[peer] = h
-+            finally:
-+                for pfd in peer_fds.values():
-+                    with contextlib.suppress(OSError):
-+                        os.close(pfd)
-+
-+        access = cu.CUmemAccessDesc()
-+        access.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-+        access.location.id = dev_idx
-+        access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-+
-+        peer_ptrs: list[int] = []
-+        local_va = 0
-+        for peer in range(tp):
-+            va = int(_cu_call(cu, cu.cuMemAddressReserve, padded, gran, 0, 0))
-+            vas.append(va)
-+            _cu_call(cu, cu.cuMemMap, va, padded, 0, peer_allocs[peer], 0)
-+            _cu_call(cu, cu.cuMemSetAccess, va, padded, [access], 1)
-+            peer_ptrs.append(va)
-+            if peer == rank:
-+                local_va = va
-+
-+        _cu_call(cu, cu.cuMemsetD8, local_va, 0, padded)
-+        dist.barrier(group=gather_group)
-+        owner = CudaVmmPeerHandle(dev_idx, padded, vas, alloc_handles)
-+        return _wrap_raw_ptr(
-+            local_va,
-+            nbytes,
-+            shape,
-+            dtype,
-+            dev_idx,
-+            device,
-+            peer_ptrs,
-+            backend_name,
-+            owner,
-+        )
-+    except BaseException:
-+        for va in vas:
-+            with contextlib.suppress(Exception):
-+                cu.cuMemUnmap(va, padded)
-+            with contextlib.suppress(Exception):
-+                cu.cuMemAddressFree(va, padded)
-+        for h in alloc_handles:
-+            with contextlib.suppress(Exception):
-+                cu.cuMemRelease(h)
-+        raise
-+    finally:
-+        if local_fd is not None:
-+            with contextlib.suppress(OSError):
-+                os.close(local_fd)
-+
-+
 +def _collective_agree(
 +    ok: bool,
 +    device: torch.device,
@@ -1511,9 +1235,8 @@ index 0000000..0a29406
 +) -> PeerAllocation:
 +    """Allocate a TP-shared mailbox buffer across `group`.
 +
-+    Tries symmetric memory, then CUDA IPC (`cuda.bindings.runtime`), then CUDA
-+    VMM (`FABRIC`, then `POSIX_FILE_DESCRIPTOR` via `SCM_RIGHTS`), agreeing
-+    collectively across TP ranks so every rank selects the same backend.
++    Tries symmetric memory first, with collective fallback to CUDA IPC
++    (`cuda.bindings.runtime`), ensuring all TP ranks pick the same backend.
 +    """
 +    if force_unicast is None:
 +        force_unicast = os.getenv("VLLM_DSV41_UNICAST_P2P_MHC", "0") == "1"
@@ -1521,8 +1244,8 @@ index 0000000..0a29406
 +    forced = os.getenv("VLLM_DSV41_P2P_BACKEND", "").strip().lower()
 +
 +    if forced in ("", "auto"):
-+        candidates = ("symm_mem", "cuda_ipc", "cuda_vmm_fabric", "cuda_vmm_fd")
-+    elif forced in ("symm_mem", "cuda_ipc", "cuda_vmm_fabric", "cuda_vmm_fd"):
++        candidates = ("symm_mem", "cuda_ipc")
++    elif forced in ("symm_mem", "cuda_ipc"):
 +        candidates = (forced,)
 +    else:
 +        raise ValueError(f"Unsupported VLLM_DSV41_P2P_BACKEND={forced!r}")
@@ -1538,14 +1261,6 @@ index 0000000..0a29406
 +                )
 +            elif name == "cuda_ipc":
 +                alloc = _allocate_cuda_ipc(shape, dtype, device, group, cpu_group)
-+            elif name == "cuda_vmm_fabric":
-+                alloc = _allocate_cuda_vmm(
-+                    shape, dtype, device, group, cpu_group, handle_kind="fabric"
-+                )
-+            elif name == "cuda_vmm_fd":
-+                alloc = _allocate_cuda_vmm(
-+                    shape, dtype, device, group, cpu_group, handle_kind="posix_fd"
-+                )
 +        except Exception as exc:
 +            err_msg = f"{type(exc).__name__}: {exc}"
 +            LAST_BACKEND_ERRORS[name] = err_msg
@@ -1566,7 +1281,6 @@ index 0000000..0a29406
 +        if _collective_agree(alloc is not None, device, group, cpu_group):
 +            assert alloc is not None
 +            return alloc
-+        # If this rank succeeded but a peer failed, release before next fallback.
 +        if alloc is not None and isinstance(alloc.handle, tuple) and alloc.handle:
 +            owner = alloc.handle[0]
 +            if hasattr(owner, "close"):

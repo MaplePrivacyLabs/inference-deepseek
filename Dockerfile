@@ -79,6 +79,7 @@ COPY patches/0008-fail-one-request-on-unusable-multimodal-input.patch \
      patches/0200-cc-unicast-p2p-specialized-decode.patch \
      patches/0210-upstream-64364-tp4-c1-specialized-decode.patch \
      patches/0211-upstream-64701-mrv2-output-copy-gather-trim.patch \
+     patches/0212-wave3-fast-concurrency-and-fastboot.patch \
      /tmp/patches/
 COPY patches/flashinfer/0007-flashinfer-globaltimer-include.patch \
      patches/flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch \
@@ -109,13 +110,13 @@ RUN python3 -B /tmp/apply_tinfoil_patches.py --recompile \
       /tmp/patches/0200-cc-unicast-p2p-specialized-decode.patch \
       /tmp/patches/0210-upstream-64364-tp4-c1-specialized-decode.patch \
       /tmp/patches/0211-upstream-64701-mrv2-output-copy-gather-trim.patch \
+      /tmp/patches/0212-wave3-fast-concurrency-and-fastboot.patch \
       /tmp/patches/flashinfer/0007-flashinfer-globaltimer-include.patch \
       /tmp/patches/flashinfer/0016-keep-the-profiling-graph-pool-in-use-during-a-tuning-pass.patch && \
     python3 -B /tmp/verify_sanitize_message.py && \
     rm -rf /tmp/apply_tinfoil_patches.py /tmp/verify_sanitize_message.py /tmp/patches
 
 COPY launch.py /opt/tinfoil/launch.py
-COPY scripts/cc_p2p_probe.py /opt/tinfoil/cc_p2p_probe.py
 COPY single_use/ /opt/tinfoil/single_use/
 
 # Pre-compile /opt/tinfoil bytecode and vLLM's model registry cache so read-only
